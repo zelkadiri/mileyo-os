@@ -17,9 +17,17 @@ import {
   isResumeRenewalOrder,
   reconcileBillingAttemptByIdempotencyKey,
   resolveBillingAttemptStatus,
+  reportNbdAdvanceAnomaly,
+  resolvePaidCycleDueDateForNbdAdvance,
   type ShopifyAdminGraphql,
 } from "./subscriptionBillingWorker.server";
-import { reconcileBillingCycleClaimOnWebhookSuccess } from "./subscriptionBillingCycleClaim.server";
+import {
+  findBillingCycleClaimByBillingAttemptId,
+  reconcileBillingCycleClaimOnWebhookSuccess,
+  type BillingCycleClaimRow,
+} from "./subscriptionBillingCycleClaim.server";
+import { extractShopifyCycleIndexFromBillingKey } from "../utils/subscriptionBillingCycleKeys";
+import { fetchShopifyBillingCycles } from "./shopifySubscriptionBillingCycle.server";
 import { isSubscriptionBillingIncidentHeld } from "../constants/subscriptionBillingIncidentHold";
 import { resetSubscriptionPausedEmailSentAt } from "./email/email.server";
 
@@ -348,6 +356,125 @@ export const handleSubscriptionBillingAttemptSuccessWebhook = async ({
     return;
   }
 
+  const resolveWebhookPaidCycleDue = async (
+    claimRow: BillingCycleClaimRow | null,
+  ) => {
+    let shopifyCycleBounds: {
+      cycleEndAt: string;
+      cycleStartAt: string;
+    } | null = null;
+
+    const cycleIndex = claimRow
+      ? extractShopifyCycleIndexFromBillingKey(claimRow.billingCycleKey)
+      : null;
+
+    if (
+      cycleIndex != null &&
+      selection.subscriptionContractId &&
+      !claimRow?.billingCycleDueAt
+    ) {
+      try {
+        const cycles = await fetchShopifyBillingCycles({
+          admin,
+          subscriptionContractId: selection.subscriptionContractId,
+        });
+        const cycle = cycles.find((row) => row.cycleIndex === cycleIndex);
+        if (cycle) {
+          shopifyCycleBounds = {
+            cycleEndAt: cycle.cycleEndAt,
+            cycleStartAt: cycle.cycleStartAt,
+          };
+        }
+      } catch (error) {
+        console.log(
+          "[BILLING] webhook — Shopify cycle bounds fetch failed for paid due",
+          {
+            error: error instanceof Error ? error.message : error,
+            selectionId: selection.id,
+          },
+        );
+      }
+    }
+
+    return resolvePaidCycleDueDateForNbdAdvance({
+      claimBillingCycleDueAt: claimRow?.billingCycleDueAt ?? null,
+      shopifyCycleBounds,
+    });
+  };
+
+  const advanceNbdFromPaidCycle = async ({
+    claimRow,
+    paymentAt,
+  }: {
+    claimRow: BillingCycleClaimRow | null;
+    paymentAt: Date;
+  }) => {
+    if (
+      !selection.subscriptionContractId ||
+      isSubscriptionBillingIncidentHeld(selection.subscriptionContractId)
+    ) {
+      if (
+        isSubscriptionBillingIncidentHeld(selection.subscriptionContractId)
+      ) {
+        console.log(
+          "[BILLING] success webhook — NBD advance skipped (incident hold)",
+          {
+            selectionId: selection.id,
+            subscriptionContractId: selection.subscriptionContractId,
+            topic,
+          },
+        );
+      }
+      return;
+    }
+
+    const paidDue = await resolveWebhookPaidCycleDue(claimRow);
+
+    if (!paidDue.ok) {
+      const ambiguous = paidDue.reason.includes("ambiguous");
+      reportNbdAdvanceAnomaly({
+        code: ambiguous ? "nbd_paid_due_ambiguous" : "nbd_paid_due_missing",
+        context: {
+          attemptId: resolved.attemptId,
+          claimId: claimRow?.id ?? null,
+          cycleIndex: claimRow
+            ? extractShopifyCycleIndexFromBillingKey(claimRow.billingCycleKey)
+            : null,
+          selectionId: selection.id,
+          shop,
+          subscriptionContractId: selection.subscriptionContractId,
+        },
+        detail: paidDue.reason,
+      });
+      return;
+    }
+
+    const advance = await ensureNextBillingDateAdvancedAfterSuccessfulPayment({
+      admin,
+      anomalyContext: {
+        attemptId: resolved.attemptId,
+        claimId: claimRow?.id ?? null,
+        cycleIndex: claimRow
+          ? extractShopifyCycleIndexFromBillingKey(claimRow.billingCycleKey)
+          : null,
+        shop,
+      },
+      dueBillingDate: paidDue.paidCycleDueDate,
+      paymentAt,
+      selectionId: selection.id,
+      subscriptionContractId: selection.subscriptionContractId,
+    });
+
+    if (!advance.ok) {
+      console.log("[BILLING] success webhook — NBD advance failed", {
+        error: advance.error,
+        paidCycleDueSource: paidDue.source,
+        selectionId: selection.id,
+        topic,
+      });
+    }
+  };
+
   if (
     await isSuccessAlreadyProcessed({
       attemptId: resolved.attemptId,
@@ -355,12 +482,24 @@ export const handleSubscriptionBillingAttemptSuccessWebhook = async ({
     })
   ) {
     // Selection already shows success — still converge the cycle claim.
-    await reconcileBillingCycleClaimOnWebhookSuccess({
+    // NBD ensure stays idempotent and separate from recovery close side-effects.
+    const claim = await reconcileBillingCycleClaimOnWebhookSuccess({
       billingAttemptId: resolved.attemptId,
       idempotencyKey: resolved.idempotencyKey,
       selectionId: selection.id,
       shopifyOrderId: resolved.orderId,
     });
+
+    if (!isResumeRenewalOrder(selection)) {
+      const attempt = resolved.attemptId
+        ? await fetchShopifyBillingAttempt(admin, resolved.attemptId)
+        : null;
+      const paymentAt =
+        (attempt?.completedAt ? new Date(attempt.completedAt) : null) ??
+        new Date();
+      await advanceNbdFromPaidCycle({ claimRow: claim, paymentAt });
+    }
+
     logBillingEvent("duplicate_webhook_ignored", {
       attemptId: resolved.attemptId,
       orderId: resolved.orderId,
@@ -377,15 +516,23 @@ export const handleSubscriptionBillingAttemptSuccessWebhook = async ({
   });
 
   // Persist cycle claim success even when worker crashed after Shopify charge.
-  const claim = await reconcileBillingCycleClaimOnWebhookSuccess({
+  let claim = await reconcileBillingCycleClaimOnWebhookSuccess({
     billingAttemptId: resolved.attemptId,
     idempotencyKey: resolved.idempotencyKey,
     selectionId: selection.id,
     shopifyOrderId: resolved.orderId,
   });
 
+  if (!claim && resolved.attemptId) {
+    claim = await findBillingCycleClaimByBillingAttemptId({
+      billingAttemptId: resolved.attemptId,
+      selectionId: selection.id,
+    });
+  }
+
   if (claim) {
     console.log("[BILLING] webhook reconciled billing cycle claim", {
+      billingCycleDueAt: claim.billingCycleDueAt?.toISOString() ?? null,
       billingCycleKey: claim.billingCycleKey,
       claimId: claim.id,
       selectionId: selection.id,
@@ -394,53 +541,21 @@ export const handleSubscriptionBillingAttemptSuccessWebhook = async ({
   }
 
   if (!isResumeRenewalOrder(selection)) {
+    // Recovery close must run even when NBD advance is skipped/idempotent.
     await closeRecoveryOnSuccessfulOrder({
       orderId: resolved.orderId,
       selectionId: selection.id,
     });
 
     // Async billing success: advance NBD even if orders/create / BoxOrder fails.
-    // Incident-held contracts stay ACTIVE but must not get a new due scheduled
-    // until ops clears deliveries / refunds.
-    if (
-      selection.subscriptionContractId &&
-      !isSubscriptionBillingIncidentHeld(selection.subscriptionContractId)
-    ) {
-      const attempt = resolved.attemptId
-        ? await fetchShopifyBillingAttempt(admin, resolved.attemptId)
-        : null;
-      const paymentAt =
-        (attempt?.completedAt ? new Date(attempt.completedAt) : null) ??
-        new Date();
-      const dueBillingDate = selection.nextBillingDate;
-
-      const advance = await ensureNextBillingDateAdvancedAfterSuccessfulPayment({
-        admin,
-        dueBillingDate,
-        paymentAt,
-        selectionId: selection.id,
-        subscriptionContractId: selection.subscriptionContractId,
-      });
-
-      if (!advance.ok) {
-        console.log("[BILLING] success webhook — NBD advance failed", {
-          error: advance.error,
-          selectionId: selection.id,
-          topic,
-        });
-      }
-    } else if (
-      isSubscriptionBillingIncidentHeld(selection.subscriptionContractId)
-    ) {
-      console.log(
-        "[BILLING] success webhook — NBD advance skipped (incident hold)",
-        {
-          selectionId: selection.id,
-          subscriptionContractId: selection.subscriptionContractId,
-          topic,
-        },
-      );
-    }
+    // Anchor on paid-cycle due from claim — never mutable selection.nextBillingDate.
+    const attempt = resolved.attemptId
+      ? await fetchShopifyBillingAttempt(admin, resolved.attemptId)
+      : null;
+    const paymentAt =
+      (attempt?.completedAt ? new Date(attempt.completedAt) : null) ??
+      new Date();
+    await advanceNbdFromPaidCycle({ claimRow: claim, paymentAt });
   }
 
   const recovery = await db.subscriptionPaymentRecovery.findFirst({

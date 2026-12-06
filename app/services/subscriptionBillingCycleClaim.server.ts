@@ -41,6 +41,7 @@ const isUniqueConstraintError = (error: unknown) =>
 
 type BillingCycleClaimDelegate = {
   create: typeof db.subscriptionBillingCycleClaim.create;
+  findFirst: typeof db.subscriptionBillingCycleClaim.findFirst;
   findUnique: typeof db.subscriptionBillingCycleClaim.findUnique;
   findUniqueOrThrow: typeof db.subscriptionBillingCycleClaim.findUniqueOrThrow;
   update: typeof db.subscriptionBillingCycleClaim.update;
@@ -74,14 +75,19 @@ export const buildStableBillingCycleKey = (
 
 /**
  * Insert-or-load durable reservation for Shopify cycleIndex BEFORE create.
+ * When `billingCycleDueAt` is provided, it is frozen on create and back-filled
+ * on existing rows that still lack the paid-cycle anchor.
  */
 export const claimOrLoadBillingCycle = async ({
+  billingCycleDueAt = null,
   selectionId,
   shop,
   shopifyCycleIndex,
   source,
   subscriptionContractId,
 }: {
+  /** Mileyo métier due at claim time — paid-cycle NBD anchor. */
+  billingCycleDueAt?: Date | null;
   selectionId: string;
   shop: string;
   shopifyCycleIndex: number;
@@ -96,10 +102,15 @@ export const claimOrLoadBillingCycle = async ({
     selectionId,
     shopifyCycleIndex,
   );
+  const dueAt =
+    billingCycleDueAt && !Number.isNaN(billingCycleDueAt.getTime())
+      ? billingCycleDueAt
+      : null;
 
   try {
     const created = await billingCycleClaims().create({
       data: {
+        billingCycleDueAt: dueAt,
         billingCycleKey,
         idempotencyKey,
         shop,
@@ -132,22 +143,30 @@ export const claimOrLoadBillingCycle = async ({
     );
   }
 
-  if (existing.status === BILLING_CYCLE_CLAIM_STATUS.SUCCEEDED) {
-    return { action: "block_succeeded", claim: existing };
+  const claim =
+    dueAt && !existing.billingCycleDueAt
+      ? await billingCycleClaims().update({
+          data: { billingCycleDueAt: dueAt },
+          where: { id: existing.id },
+        })
+      : existing;
+
+  if (claim.status === BILLING_CYCLE_CLAIM_STATUS.SUCCEEDED) {
+    return { action: "block_succeeded", claim };
   }
 
-  if (existing.status === BILLING_CYCLE_CLAIM_STATUS.UNCERTAIN) {
-    return { action: "block_uncertain", claim: existing };
+  if (claim.status === BILLING_CYCLE_CLAIM_STATUS.UNCERTAIN) {
+    return { action: "block_uncertain", claim };
   }
 
   if (
-    existing.status === BILLING_CYCLE_CLAIM_STATUS.CLAIMED ||
-    existing.status === BILLING_CYCLE_CLAIM_STATUS.SUBMITTED
+    claim.status === BILLING_CYCLE_CLAIM_STATUS.CLAIMED ||
+    claim.status === BILLING_CYCLE_CLAIM_STATUS.SUBMITTED
   ) {
-    return { action: "reconcile_in_flight", claim: existing };
+    return { action: "reconcile_in_flight", claim };
   }
 
-  return { action: "proceed", claim: existing, isNew: false };
+  return { action: "proceed", claim, isNew: false };
 };
 
 export const markBillingCycleClaimSubmitted = async ({
@@ -486,6 +505,21 @@ export const findBillingCycleClaimByIdempotencyKey = async (
 ) =>
   billingCycleClaims().findUnique({
     where: { idempotencyKey },
+  });
+
+export const findBillingCycleClaimByBillingAttemptId = async ({
+  billingAttemptId,
+  selectionId,
+}: {
+  billingAttemptId: string;
+  selectionId: string;
+}) =>
+  billingCycleClaims().findFirst({
+    orderBy: { updatedAt: "desc" },
+    where: {
+      billingAttemptId,
+      subscriptionMealSelectionId: selectionId,
+    },
   });
 
 export const reconcileBillingCycleClaimOnWebhookSuccess = async ({

@@ -12,6 +12,8 @@ const ALLOWED_CONTEXT_KEYS = [
   "shopifyOrderId",
   "orderName",
   "billingAttemptId",
+  "claimId",
+  "cycleIndex",
   "recoveryId",
   "emailEventId",
   "emailEventType",
@@ -33,6 +35,7 @@ type CaptureExceptionFn = (
   exception: unknown,
   captureContext?: {
     extra?: Record<string, string | number | boolean | null>;
+    fingerprint?: string[];
   },
 ) => string;
 
@@ -110,6 +113,7 @@ export const sanitizeTechnicalErrorContext = (
 export const captureTechnicalError = (
   error: unknown,
   context?: Record<string, unknown> | null,
+  options?: { fingerprint?: string[] },
 ): void => {
   initSentry();
 
@@ -119,11 +123,20 @@ export const captureTechnicalError = (
 
   const extra = sanitizeTechnicalErrorContext(context);
   const exception = toError(error);
+  const fingerprint =
+    options?.fingerprint && options.fingerprint.length > 0
+      ? options.fingerprint
+      : undefined;
 
-  captureExceptionImpl(
-    exception,
-    Object.keys(extra).length > 0 ? { extra } : undefined,
-  );
+  if (Object.keys(extra).length === 0 && !fingerprint) {
+    captureExceptionImpl(exception);
+    return;
+  }
+
+  captureExceptionImpl(exception, {
+    ...(Object.keys(extra).length > 0 ? { extra } : {}),
+    ...(fingerprint ? { fingerprint } : {}),
+  });
 };
 
 /** @internal Mileyo business regression tests only. */

@@ -83,6 +83,77 @@ export const computeNextSubscriptionCycleBillingAt = (
     timezone,
   );
 
+export type MileyoCycleDueFromBoundsResult =
+  | { ok: true; paidCycleDueDate: Date }
+  | {
+      ok: false;
+      reason:
+        | "invalid_bounds"
+        | "no_mileyo_saturday"
+        | "ambiguous_mileyo_saturdays";
+      candidates: Date[];
+    };
+
+/**
+ * Mileyo métier Saturday 00:05 Paris inside Shopify cycle bounds.
+ * Not interchangeable with billingAttemptExpectedDate.
+ *
+ * Retains a date only when exactly one Saturday slot falls in the inclusive
+ * window — never picks the first of several ambiguously.
+ */
+export const resolveMileyoCycleDueWithinShopifyBounds = ({
+  cycleEndAt,
+  cycleStartAt,
+  timezone = SUBSCRIPTION_CYCLE_TIMEZONE,
+}: {
+  cycleEndAt: string | Date;
+  cycleStartAt: string | Date;
+  timezone?: string;
+}): MileyoCycleDueFromBoundsResult => {
+  const start = new Date(cycleStartAt);
+  const end = new Date(cycleEndAt);
+
+  if (
+    Number.isNaN(start.getTime()) ||
+    Number.isNaN(end.getTime()) ||
+    end.getTime() < start.getTime()
+  ) {
+    return { ok: false, reason: "invalid_bounds", candidates: [] };
+  }
+
+  const candidates: Date[] = [];
+  // start - 1ms so an exact Saturday 00:05 cycle start is still selected.
+  let candidate = computeNextSubscriptionCycleBillingAt(
+    new Date(start.getTime() - 1),
+    timezone,
+  );
+
+  for (let i = 0; i < 8; i += 1) {
+    if (candidate.getTime() > end.getTime()) {
+      break;
+    }
+
+    if (
+      candidate.getTime() >= start.getTime() &&
+      candidate.getTime() <= end.getTime()
+    ) {
+      candidates.push(candidate);
+    }
+
+    candidate = computeNextSubscriptionCycleBillingAt(candidate, timezone);
+  }
+
+  if (candidates.length === 0) {
+    return { ok: false, reason: "no_mileyo_saturday", candidates };
+  }
+
+  if (candidates.length > 1) {
+    return { ok: false, reason: "ambiguous_mileyo_saturdays", candidates };
+  }
+
+  return { ok: true, paidCycleDueDate: candidates[0]! };
+};
+
 /**
  * Next payment-retry slot after the reference instant.
  *

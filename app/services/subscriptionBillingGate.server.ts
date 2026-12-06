@@ -196,6 +196,7 @@ export const prepareCanonicalCycleBilling = async ({
   const cycle = resolved.cycle;
 
   const claimResult = await claimOrLoadBillingCycle({
+    billingCycleDueAt: nextBillingDate,
     selectionId,
     shop,
     shopifyCycleIndex,

@@ -460,6 +460,7 @@ const createClaimStore = () => {
         const now = new Date();
         const row: BillingCycleClaimRow = {
           billingAttemptId: data.billingAttemptId ?? null,
+          billingCycleDueAt: data.billingCycleDueAt ?? null,
           billingCycleKey: data.billingCycleKey,
           claimedAt: data.claimedAt ?? now,
           createdAt: data.createdAt ?? now,
@@ -479,6 +480,15 @@ const createClaimStore = () => {
         rows.push(row);
         return copy(row);
       }),
+    findFirst: async ({
+      where,
+    }: {
+      orderBy?: unknown;
+      where: ClaimWhere;
+    }) => {
+      const found = rows.find((row) => matchesClaimWhere(row, where));
+      return found ? copy(found) : null;
+    },
     findUnique: async ({ where }: { where: ClaimWhere }) => {
       const found = rows.find((row) => matchesClaimWhere(row, where));
       return found ? copy(found) : null;
@@ -551,6 +561,7 @@ const seedClaim = (
   const now = new Date("2026-11-14T01:00:00.000Z");
   return {
     billingAttemptId: attemptNew,
+    billingCycleDueAt: null,
     billingCycleKey: cycleKey,
     claimedAt: now,
     createdAt: now,

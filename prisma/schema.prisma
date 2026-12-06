@@ -132,6 +132,9 @@ model SubscriptionMealSelection {
   lastBillingAttemptStatus        String?
   lastBillingAttemptError         String?
   lastBillingAttemptId            String?
+  /// Short-lived lease for post-payment NBD advance (multi-instance Vercel).
+  nbdAdvanceLockToken             String?
+  nbdAdvanceLockExpiresAt         DateTime?
   resumeAttemptKey                String?
   resumeAttemptStatus             String?
   resumeAttemptStartedAt          DateTime?
@@ -277,6 +280,9 @@ model SubscriptionBillingCycleClaim {
   billingAttemptId            String?
   shopifyOrderId              String?
   lastErrorMessage            String?
+  /// Mileyo métier nextBillingDate that was due when this cycle was claimed.
+  /// Canonical paid-cycle anchor for post-payment NBD advance (not Shopify expected).
+  billingCycleDueAt           DateTime?
   claimedAt                   DateTime  @default(now())
   succeededAt                 DateTime?
   lastReconciledAt            DateTime?

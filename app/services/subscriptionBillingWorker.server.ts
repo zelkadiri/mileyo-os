@@ -16,8 +16,20 @@ import {
 } from "./subscriptionPaymentRecovery.server";
 import { alignImmediatePaymentResumeWithDeliverySchedule } from "./deliverySchedule.server";
 import { evaluateDeliveryBillingReadiness } from "../utils/deliveryDate";
-import { buildAutoBillingIdempotencyKey } from "../utils/subscriptionBillingCycleKeys";
-import { computeNextSubscriptionCycleBillingAt } from "../utils/subscriptionCycleBilling";
+import {
+  buildAutoBillingIdempotencyKey,
+  extractShopifyCycleIndexFromBillingKey,
+} from "../utils/subscriptionBillingCycleKeys";
+import {
+  calculateNextBillingDateFromPolicy as calculateNextBillingDateFromPolicyCore,
+  ensureNextBillingDateAdvancedAfterSuccessfulPayment as ensureNbdAdvanceCore,
+  planNextBillingDateAdvanceAfterSuccessfulPayment,
+  resolveAutoBillingNextBillingDate,
+  resolvePaidCycleDueDateForNbdAdvance,
+  reportNbdAdvanceAnomaly,
+  type EnsureNbdAdvanceDeps,
+  type SubscriptionBillingPolicy as NbdSubscriptionBillingPolicy,
+} from "./subscriptionBillingNbdAdvance.server";
 import { markMealSelectionExplicitForCurrentDelivery } from "./email/meal-selection-email.server";
 import { captureTechnicalError } from "./observability/captureTechnicalError.server";
 import { isSubscriptionBillingIncidentHeld } from "../constants/subscriptionBillingIncidentHold";
@@ -32,7 +44,6 @@ import {
   BILLING_CYCLE_CLAIM_SOURCE,
   prepareCanonicalCycleBilling,
 } from "./subscriptionBillingGate.server";
-import { extractShopifyCycleIndexFromBillingKey } from "../utils/subscriptionBillingCycleKeys";
 import {
   resolveSubscriptionBillingAttemptOriginTime,
   type ShopifyBillingCycleSnapshot,
@@ -43,6 +54,13 @@ export {
   buildAutoBillingIdempotencyKeyFromShopifyCycle,
   buildBillingCycleKeyFromShopifyCycle,
 } from "../utils/subscriptionBillingCycleKeys";
+export {
+  planNextBillingDateAdvanceAfterSuccessfulPayment,
+  resolveAutoBillingNextBillingDate,
+  resolvePaidCycleDueDateForNbdAdvance,
+  reportNbdAdvanceAnomaly,
+};
+export type { EnsureNbdAdvanceDeps };
 
 const billingAttemptCreateMutation = `#graphql
   mutation SubscriptionBillingAttemptCreate(
@@ -261,10 +279,7 @@ const getGraphqlUserErrors = (
     .filter(Boolean)
     .join(" ") ?? "";
 
-export type SubscriptionBillingPolicy = {
-  interval: string;
-  intervalCount: number;
-};
+export type SubscriptionBillingPolicy = NbdSubscriptionBillingPolicy;
 
 type SubscriptionContractBillingPolicyResponse = {
   data?: {
@@ -661,34 +676,8 @@ export const fetchSubscriptionContractBillingPolicy = async (
   return { interval, intervalCount };
 };
 
-export const calculateNextBillingDateFromPolicy = (
-  paymentDate: Date,
-  billingPolicy: SubscriptionBillingPolicy,
-): Date => {
-  const count = billingPolicy.intervalCount;
-  const msPerDay = 24 * 60 * 60 * 1000;
-
-  switch (billingPolicy.interval) {
-    case "DAY":
-      return new Date(paymentDate.getTime() + count * msPerDay);
-    case "WEEK":
-      return new Date(paymentDate.getTime() + count * 7 * msPerDay);
-    case "MONTH": {
-      const result = new Date(paymentDate.getTime());
-      result.setUTCMonth(result.getUTCMonth() + count);
-      return result;
-    }
-    case "YEAR": {
-      const result = new Date(paymentDate.getTime());
-      result.setUTCFullYear(result.getUTCFullYear() + count);
-      return result;
-    }
-    default:
-      throw new Error(
-        `Unsupported billing interval: ${billingPolicy.interval}`,
-      );
-  }
-};
+export const calculateNextBillingDateFromPolicy =
+  calculateNextBillingDateFromPolicyCore;
 
 const parseShopifyDateTime = (value: string | null | undefined) => {
   if (!value) {
@@ -876,142 +865,46 @@ export const isSuccessfulBillingAwaitingNextBillingAdvance = (
  * Next cycle after a paid due date. Prefers Shopify billing policy; falls back
  * to the next Saturday 00:05 Paris slot after the payment.
  */
-export const resolveAutoBillingNextBillingDate = ({
-  billingPolicy,
-  dueBillingDate,
-  paymentAt,
-}: {
-  billingPolicy: SubscriptionBillingPolicy | null;
-  dueBillingDate: Date | null;
-  paymentAt: Date;
-}): Date => {
-  const anchor =
-    dueBillingDate && !Number.isNaN(dueBillingDate.getTime())
-      ? dueBillingDate
-      : paymentAt;
-
-  if (billingPolicy) {
-    const fromPolicy = calculateNextBillingDateFromPolicy(anchor, billingPolicy);
-
-    if (fromPolicy.getTime() > paymentAt.getTime()) {
-      return fromPolicy;
-    }
-  }
-
-  return computeNextSubscriptionCycleBillingAt(
-    new Date(Math.max(anchor.getTime(), paymentAt.getTime())),
-  );
-};
-
 /**
- * After a successful (or reconciled-successful) auto charge, advance Shopify +
- * local nextBillingDate. Independent of BoxOrder / kitchen prep success.
+ * Post-payment NBD advance — wired with real Shopify GraphQL helpers.
+ * Core logic lives in subscriptionBillingNbdAdvance.server (no shopify.server import).
  */
 export const ensureNextBillingDateAdvancedAfterSuccessfulPayment = async ({
   admin,
+  anomalyContext,
+  deps,
   dueBillingDate,
   paymentAt,
   selectionId,
   subscriptionContractId,
 }: {
   admin: ShopifyAdminGraphql;
+  anomalyContext?: {
+    attemptId?: string | null;
+    claimId?: string | null;
+    cycleIndex?: number | null;
+    shop?: string | null;
+  };
+  deps?: EnsureNbdAdvanceDeps;
   dueBillingDate: Date | null;
   paymentAt: Date;
   selectionId: string;
   subscriptionContractId: string;
-}): Promise<
-  { ok: true; nextBillingDate: Date } | { ok: false; error: string }
-> => {
-  let currentShopify: Date | null = null;
-
-  try {
-    currentShopify = await fetchSubscriptionContractNextBillingDate(
-      admin,
-      subscriptionContractId,
-    );
-  } catch (error) {
-    console.log("[BILLING] post-payment nextBillingDate fetch failed", {
-      error: error instanceof Error ? error.message : error,
-      selectionId,
-      subscriptionContractId,
-    });
-  }
-
-  const minAdvancedMs =
-    (dueBillingDate?.getTime() ?? paymentAt.getTime()) + 5 * 24 * 60 * 60 * 1000;
-
-  if (currentShopify && currentShopify.getTime() >= minAdvancedMs) {
-    await db.subscriptionMealSelection.update({
-      data: { nextBillingDate: currentShopify },
-      where: { id: selectionId },
-    });
-
-    console.log("[BILLING] nextBillingDate already advanced on Shopify — synced", {
-      nextBillingDate: currentShopify.toISOString(),
-      selectionId,
-      subscriptionContractId,
-    });
-
-    return { ok: true, nextBillingDate: currentShopify };
-  }
-
-  let billingPolicy: SubscriptionBillingPolicy | null = null;
-
-  try {
-    billingPolicy = await fetchSubscriptionContractBillingPolicy(
-      admin,
-      subscriptionContractId,
-    );
-  } catch (error) {
-    console.log("[BILLING] billingPolicy fetch failed during NBD advance", {
-      error: error instanceof Error ? error.message : error,
-      selectionId,
-      subscriptionContractId,
-    });
-  }
-
-  let target = resolveAutoBillingNextBillingDate({
-    billingPolicy,
+}) =>
+  ensureNbdAdvanceCore({
+    admin,
+    anomalyContext,
+    deps: {
+      fetchBillingPolicy: fetchSubscriptionContractBillingPolicy,
+      fetchNextBillingDate: fetchSubscriptionContractNextBillingDate,
+      setNextBillingDate: setSubscriptionContractNextBillingDate,
+      ...deps,
+    },
     dueBillingDate,
     paymentAt,
-  });
-
-  if (target.getTime() <= Date.now()) {
-    target = computeNextSubscriptionCycleBillingAt(new Date());
-  }
-
-  const shopifyUpdate = await setSubscriptionContractNextBillingDate(
-    admin,
-    subscriptionContractId,
-    target,
-  );
-
-  if (!shopifyUpdate.ok) {
-    console.log("[BILLING] post-payment nextBillingDate advance failed", {
-      error: shopifyUpdate.error,
-      selectionId,
-      subscriptionContractId,
-      targetNextBillingDate: target.toISOString(),
-    });
-
-    return { ok: false, error: shopifyUpdate.error };
-  }
-
-  await db.subscriptionMealSelection.update({
-    data: { nextBillingDate: shopifyUpdate.nextBillingDate },
-    where: { id: selectionId },
-  });
-
-  console.log("[BILLING] nextBillingDate advanced after successful payment", {
-    dueBillingDate: dueBillingDate?.toISOString() ?? null,
-    nextBillingDate: shopifyUpdate.nextBillingDate.toISOString(),
-    paymentAt: paymentAt.toISOString(),
     selectionId,
     subscriptionContractId,
   });
-
-  return { ok: true, nextBillingDate: shopifyUpdate.nextBillingDate };
-};
 
 export const buildResumeBillingIdempotencyKey = (
   selectionId: string,
@@ -2813,36 +2706,82 @@ export const processDueSubscriptionBillings = async (
     }
 
     if (skipReason === "cycle_already_paid_unadvanced") {
-      const dueBillingDate = currentSelection.nextBillingDate;
       const paymentAt =
         currentSelection.lastBillingAttemptAt ?? new Date();
       const autoRepairEnabled =
         process.env.ENABLE_STUCK_NBD_AUTO_REPAIR === "true";
 
+      let paidCycleDueDate: Date | null = null;
+      let paidDueSource: string | null = null;
+      let paidClaimId: string | null = null;
+      let paidCycleIndex: number | null = null;
+
+      if (currentSelection.lastBillingAttemptId) {
+        const paidClaim = await db.subscriptionBillingCycleClaim.findFirst({
+          orderBy: { updatedAt: "desc" },
+          where: {
+            billingAttemptId: currentSelection.lastBillingAttemptId,
+            subscriptionMealSelectionId: currentSelection.id,
+          },
+        });
+        paidClaimId = paidClaim?.id ?? null;
+        paidCycleIndex = paidClaim
+          ? extractShopifyCycleIndexFromBillingKey(paidClaim.billingCycleKey)
+          : null;
+        const resolvedPaidDue = resolvePaidCycleDueDateForNbdAdvance({
+          claimBillingCycleDueAt: paidClaim?.billingCycleDueAt ?? null,
+        });
+        if (resolvedPaidDue.ok) {
+          paidCycleDueDate = resolvedPaidDue.paidCycleDueDate;
+          paidDueSource = resolvedPaidDue.source;
+        }
+      }
+
       console.log("[BILLING] paid cycle still due — skip charge; NBD repair gated", {
         autoRepairEnabled,
-        dueBillingDate: dueBillingDate?.toISOString() ?? null,
+        dueBillingDate: paidCycleDueDate?.toISOString() ?? null,
         lastBillingAttemptId: currentSelection.lastBillingAttemptId,
+        paidDueSource,
         selectionId: currentSelection.id,
         source: "cron",
       });
 
-      // Never auto-advance NBD for incident-held contracts, and never by default
-      // until ops enables ENABLE_STUCK_NBD_AUTO_REPAIR after reconciliation.
+      // Never auto-advance without proven paid due (claim.billingCycleDueAt).
+      // Mutable local NBD is not a fallback — fail-closed + observable.
       if (
         autoRepairEnabled &&
         !isSubscriptionBillingIncidentHeld(
           currentSelection.subscriptionContractId,
         ) &&
         currentSelection.subscriptionContractId &&
-        dueBillingDate
+        paidCycleDueDate
       ) {
         await ensureNextBillingDateAdvancedAfterSuccessfulPayment({
           admin,
-          dueBillingDate,
+          anomalyContext: {
+            attemptId: currentSelection.lastBillingAttemptId,
+            claimId: paidClaimId,
+            cycleIndex: paidCycleIndex,
+            shop,
+          },
+          dueBillingDate: paidCycleDueDate,
           paymentAt,
           selectionId: currentSelection.id,
           subscriptionContractId: currentSelection.subscriptionContractId,
+        });
+      } else if (autoRepairEnabled && !paidCycleDueDate) {
+        reportNbdAdvanceAnomaly({
+          code: "nbd_paid_due_missing",
+          context: {
+            attemptId: currentSelection.lastBillingAttemptId,
+            claimId: paidClaimId,
+            cycleIndex: paidCycleIndex,
+            selectionId: currentSelection.id,
+            shop,
+            subscriptionContractId: currentSelection.subscriptionContractId,
+          },
+          detail:
+            "Stuck NBD repair skipped — claim.billingCycleDueAt absent (no mutable NBD fallback)",
         });
       }
 
@@ -2974,13 +2913,40 @@ export const processDueSubscriptionBillings = async (
           !isSubscriptionBillingIncidentHeld(contractId) &&
           process.env.ENABLE_STUCK_NBD_AUTO_REPAIR === "true"
         ) {
-          await ensureNextBillingDateAdvancedAfterSuccessfulPayment({
-            admin,
-            dueBillingDate,
-            paymentAt,
-            selectionId: currentSelection.id,
-            subscriptionContractId: contractId,
+          const resolvedPaidDue = resolvePaidCycleDueDateForNbdAdvance({
+            claimBillingCycleDueAt: claim.billingCycleDueAt ?? null,
           });
+          if (resolvedPaidDue.ok) {
+            await ensureNextBillingDateAdvancedAfterSuccessfulPayment({
+              admin,
+              anomalyContext: {
+                attemptId: reconciled.attempt?.id ?? null,
+                claimId: claim.id,
+                cycleIndex:
+                  extractShopifyCycleIndexFromBillingKey(claim.billingCycleKey),
+                shop,
+              },
+              dueBillingDate: resolvedPaidDue.paidCycleDueDate,
+              paymentAt,
+              selectionId: currentSelection.id,
+              subscriptionContractId: contractId,
+            });
+          } else {
+            reportNbdAdvanceAnomaly({
+              code: "nbd_paid_due_missing",
+              context: {
+                attemptId: reconciled.attempt?.id ?? null,
+                claimId: claim.id,
+                cycleIndex:
+                  extractShopifyCycleIndexFromBillingKey(claim.billingCycleKey),
+                selectionId: currentSelection.id,
+                shop,
+                subscriptionContractId: contractId,
+              },
+              detail:
+                "already_paid reconcile — NBD repair skipped without claim.billingCycleDueAt",
+            });
+          }
         }
         summary.skipped += 1;
         summary.skipReasons[skipReason] += 1;
