@@ -9,17 +9,12 @@
  *
  * 2026-12-06 Phase 12: Rania Omari (27190526280) + Abdou Tounkara (27247182152)
  * — misaligned Shopify calendar, NBD 2026-12-05 unpaid, delivery 2026-12-10.
- * Hold blocks auto-charge / recovery retries / resume billing / NBD advance.
- * Clear ONLY after A3 calendar align + explicit ops validation of next legitimate
- * cycle — do NOT wait for a successful renewal while the hold is active (it
- * blocks that renewal).
+ *
+ * 2026-12-07 Phase 17: commercial abandon of Dec 5 (€240); no Dec 10 delivery;
+ * resume Sat 12 Dec 00:05 Paris / delivery Thu 17 after payment. A3 applied
+ * under hold. Cleared after NBD reprogramming to 2026-12-11T23:05:00Z + ops GO.
  */
-export const SUBSCRIPTION_BILLING_INCIDENT_HOLD_CONTRACT_IDS = [
-  /** Rania Omari — calendar misalign; protect Dec 5 cycle / Dec 10 delivery. */
-  "27190526280",
-  /** Abdou Tounkara — calendar misalign; protect Dec 5 cycle / Dec 10 delivery. */
-  "27247182152",
-] as const;
+export const SUBSCRIPTION_BILLING_INCIDENT_HOLD_CONTRACT_IDS = [] as const;
 
 export const isSubscriptionBillingIncidentHeld = (
   subscriptionContractId: string | null | undefined,

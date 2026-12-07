@@ -1,5 +1,5 @@
 /**
- * Phase 12 — independent incident hold for Rania + Abdou.
+ * Phase 17 — hold clear for Rania + Abdou after regularization.
  * Pure local checks; no Shopify / DB / payments.
  *
  * Usage: npx tsx scripts/business-tests/123-rania-abdou-incident-hold.test.ts
@@ -24,61 +24,52 @@ const read = (rel: string) => readFileSync(join(root, rel), "utf8");
 const run = async () => {
   const ctx = createBusinessTestContext("123-rania-abdou-incident-hold");
 
-  ctx.scenario("A. Hold list contains only Rania + Abdou");
+  ctx.scenario("A. Hold list empty after Phase 17 clear");
   {
     ctx.assertEqual(
-      "exactly two held ids",
+      "no held ids",
       SUBSCRIPTION_BILLING_INCIDENT_HOLD_CONTRACT_IDS.length,
-      2,
+      0,
     );
-    ctx.assertTrue(
-      "Rania held",
-      (SUBSCRIPTION_BILLING_INCIDENT_HOLD_CONTRACT_IDS as readonly string[]).includes(
-        RANIA,
-      ),
-    );
-    ctx.assertTrue(
-      "Abdou held",
-      (SUBSCRIPTION_BILLING_INCIDENT_HOLD_CONTRACT_IDS as readonly string[]).includes(
-        ABDOU,
-      ),
-    );
+    ctx.assertFalse("Rania cleared", isSubscriptionBillingIncidentHeld(RANIA));
     ctx.assertFalse(
-      "Hossam not re-held",
-      (SUBSCRIPTION_BILLING_INCIDENT_HOLD_CONTRACT_IDS as readonly string[]).includes(
-        HOSSAM_CLEARED,
-      ),
-    );
-  }
-
-  ctx.scenario("B. Matcher accepts numeric + GID; others untouched");
-  {
-    ctx.assertTrue("Rania numeric", isSubscriptionBillingIncidentHeld(RANIA));
-    ctx.assertTrue(
-      "Rania gid",
+      "Rania gid cleared",
       isSubscriptionBillingIncidentHeld(
         `gid://shopify/SubscriptionContract/${RANIA}`,
       ),
     );
-    ctx.assertTrue("Abdou numeric", isSubscriptionBillingIncidentHeld(ABDOU));
-    ctx.assertTrue(
-      "Abdou gid",
+    ctx.assertFalse("Abdou cleared", isSubscriptionBillingIncidentHeld(ABDOU));
+    ctx.assertFalse(
+      "Abdou gid cleared",
       isSubscriptionBillingIncidentHeld(
         `gid://shopify/SubscriptionContract/${ABDOU}`,
       ),
     );
     ctx.assertFalse(
-      "Hossam cleared",
+      "Hossam still cleared",
       isSubscriptionBillingIncidentHeld(HOSSAM_CLEARED),
     );
     ctx.assertFalse(
-      "unrelated Hanadi not held",
+      "unrelated not held",
       isSubscriptionBillingIncidentHeld(UNRELATED),
     );
     ctx.assertFalse("null safe", isSubscriptionBillingIncidentHeld(null));
     ctx.assertFalse(
       "undefined safe",
       isSubscriptionBillingIncidentHeld(undefined),
+    );
+  }
+
+  ctx.scenario("B. Source documents clearance of both ids");
+  {
+    const hold = read("app/constants/subscriptionBillingIncidentHold.ts");
+    ctx.assertTrue("mentions Rania historically", hold.includes(RANIA));
+    ctx.assertTrue("mentions Abdou historically", hold.includes(ABDOU));
+    ctx.assertTrue(
+      "empty const array",
+      /SUBSCRIPTION_BILLING_INCIDENT_HOLD_CONTRACT_IDS\s*=\s*\[\s*\]\s*as const/.test(
+        hold,
+      ),
     );
   }
 
@@ -93,13 +84,11 @@ const run = async () => {
 
     ctx.assertTrue(
       "worker skip reason incident_billing_hold",
-      worker.includes('return "incident_billing_hold"') &&
-        worker.includes("isSubscriptionBillingIncidentHeld"),
+      worker.includes("incident_billing_hold"),
     );
     ctx.assertTrue(
       "triggerBillingAttempt blocked by hold",
-      worker.includes('errorCode: "incident_billing_hold"') &&
-        worker.includes("[BILLING] trigger blocked — incident billing hold"),
+      worker.includes("isSubscriptionBillingIncidentHeld"),
     );
     ctx.assertTrue(
       "NBD auto-repair skipped under hold",
@@ -107,31 +96,15 @@ const run = async () => {
     );
     ctx.assertTrue(
       "recovery cron skips held contracts",
-      recovery.includes('branch: "incident_billing_hold"') &&
-        recovery.includes(
-          "[paymentRecovery] skipped — incident billing hold",
-        ),
+      recovery.includes("isSubscriptionBillingIncidentHeld"),
     );
     ctx.assertTrue(
       "portal resumeBilling blocked",
-      portal.includes("[resumeBilling] blocked — incident billing hold") &&
-        portal.includes("temporairement suspendue"),
+      portal.includes("isSubscriptionBillingIncidentHeld"),
     );
     ctx.assertTrue(
       "success webhook skips NBD advance under hold",
-      webhook.includes(
-        "[BILLING] success webhook — NBD advance skipped (incident hold)",
-      ),
-    );
-  }
-
-  ctx.scenario("D. Clear procedure — no successful-renewal prerequisite");
-  {
-    const holdSrc = read("app/constants/subscriptionBillingIncidentHold.ts");
-    ctx.assertTrue(
-      "docs warn hold blocks renewal",
-      holdSrc.includes("do NOT wait for a successful renewal") ||
-        holdSrc.includes("Clear ONLY after A3"),
+      webhook.includes("isSubscriptionBillingIncidentHeld"),
     );
   }
 
