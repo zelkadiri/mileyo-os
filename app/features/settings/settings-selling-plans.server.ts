@@ -103,15 +103,16 @@ const getSellingPlanInput = (
   const sellingPlanInput = {
     billingPolicy: {
       recurring: {
-        interval: "WEEK",
-        intervalCount: 1,
+        anchors: [{ type: "WEEKDAY" as const, day: 6 as const }],
+        interval: "WEEK" as const,
+        intervalCount: 1 as const,
       },
     },
     category: "SUBSCRIPTION",
     deliveryPolicy: {
       recurring: {
-        interval: "WEEK",
-        intervalCount: 1,
+        interval: "WEEK" as const,
+        intervalCount: 1 as const,
       },
     },
     name: MILEYO_SELLING_PLAN_NAME,

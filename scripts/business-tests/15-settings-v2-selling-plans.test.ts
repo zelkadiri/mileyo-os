@@ -444,6 +444,16 @@ const runSuite = async () => {
     1,
   );
   ctx.assertEqual(
+    "billing Saturday WEEKDAY anchor day 6",
+    plan.billingPolicy.recurring.anchors?.[0]?.day,
+    6,
+  );
+  ctx.assertEqual(
+    "billing Saturday WEEKDAY anchor type",
+    plan.billingPolicy.recurring.anchors?.[0]?.type,
+    "WEEKDAY",
+  );
+  ctx.assertEqual(
     "delivery interval WEEK",
     plan.deliveryPolicy.recurring.interval,
     "WEEK",

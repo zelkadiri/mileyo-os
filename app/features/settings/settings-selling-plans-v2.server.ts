@@ -172,6 +172,8 @@ export type SetupV2WeeklySellingPlansResult = {
 export type V2WeeklySellingPlanInput = {
   billingPolicy: {
     recurring: {
+      /** Saturday — aligns Shopify cycle expected dates with métier billing. */
+      anchors: Array<{ type: "WEEKDAY"; day: 6 }>;
       interval: "WEEK";
       intervalCount: 1;
     };
@@ -474,6 +476,7 @@ export const getV2WeeklySellingPlanGroupInput =
       {
         billingPolicy: {
           recurring: {
+            anchors: [{ type: "WEEKDAY", day: 6 }],
             interval: "WEEK",
             intervalCount: 1,
           },

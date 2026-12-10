@@ -25,11 +25,13 @@ import {
   getDeliveryDateFromLineItemProperties,
   type LineItemProperty,
 } from "../utils/orderLineItemProperties";
+import { captureTechnicalError } from "./observability/captureTechnicalError.server";
 import {
   fetchSubscriptionContractNextBillingDate,
   setSubscriptionContractNextBillingDate,
   type ShopifyAdminGraphql,
 } from "./subscriptionBillingWorker.server";
+import { ensureSaturdayBillingAnchorOnContract } from "./subscriptionSaturdayBillingAnchor.server";
 
 export type FirstOrderDeliveryScheduleResolution = {
   deliveryRescheduleReason: DeliveryRescheduleReason | null;
@@ -128,12 +130,48 @@ const alignBillingWithDeliverySchedule = async ({
       where: { id: selectionId },
     });
 
+    // A3: durable Saturday WEEKDAY anchor so Shopify cycle expected dates stay
+    // aligned. Idempotent; does not alter NBD/delivery. Failures are logged —
+    // NBD alignment above remains the source of truth for the next charge.
+    const anchorResult = await ensureSaturdayBillingAnchorOnContract({
+      admin,
+      selectionId,
+      shopifyOrderId,
+      source: "first_order_or_renewal_billing_alignment",
+      subscriptionContractId,
+    });
+    if (anchorResult.status === "failed") {
+      console.log("[BILLING_ALIGNMENT] saturday_anchor_failed_after_nbd_align", {
+        reason: anchorResult.reason ?? null,
+        selectionId,
+        shopifyOrderId,
+        subscriptionContractId,
+      });
+      // NBD already aligned — surface A3 failure for ops; safe retry on next
+      // ORDERS_CREATE renewal alignment or portal resume (idempotent A3).
+      captureTechnicalError(
+        new Error(
+          `[SATURDAY_BILLING_ANCHOR] failed_after_nbd_align: ${
+            anchorResult.reason ?? "unknown"
+          }`,
+        ),
+        {
+          errorCode: "saturday_billing_anchor_failed",
+          selectionId,
+          shopifyOrderId,
+          source: "first_order_or_renewal_billing_alignment",
+          subscriptionContractId,
+        },
+      );
+    }
+
     console.log("[BILLING_ALIGNMENT] aligned_with_delivery_cutoff", {
       alignedNextBillingDate: shopifyUpdate.nextBillingDate.toISOString(),
       currentDeliveryDate,
       nextDeliveryDate,
       previousNextBillingDate: previousNextBillingDate?.toISOString() ?? null,
       reason: "aligned_with_delivery_cutoff",
+      saturdayAnchorStatus: anchorResult.status,
       selectionId,
       shopifyOrderId,
       subscriptionContractId,
@@ -369,12 +407,40 @@ const alignResumeDeliveryScheduleOnShopify = async ({
       where: { id: selectionId },
     });
 
+    const anchorResult = await ensureSaturdayBillingAnchorOnContract({
+      admin,
+      selectionId,
+      source: "resume_billing_alignment",
+      subscriptionContractId,
+    });
+    if (anchorResult.status === "failed") {
+      console.log("[RESUME_ALIGNMENT] saturday_anchor_failed_after_nbd_align", {
+        reason: anchorResult.reason ?? null,
+        selectionId,
+        subscriptionContractId,
+      });
+      captureTechnicalError(
+        new Error(
+          `[SATURDAY_BILLING_ANCHOR] failed_after_resume_nbd_align: ${
+            anchorResult.reason ?? "unknown"
+          }`,
+        ),
+        {
+          errorCode: "saturday_billing_anchor_failed",
+          selectionId,
+          source: "resume_billing_alignment",
+          subscriptionContractId,
+        },
+      );
+    }
+
     console.log("[RESUME_ALIGNMENT] aligned", {
       alignedNextBillingDate: shopifyUpdate.nextBillingDate.toISOString(),
       mode,
       nextDeliveryAfterResume: resumeSchedule.nextDeliveryAfterResume,
       previousNextBillingDate: previousNextBillingDate?.toISOString() ?? null,
       resumeTargetDeliveryDate: resumeSchedule.resumeTargetDeliveryDate,
+      saturdayAnchorStatus: anchorResult.status,
       selectionId,
       subscriptionContractId,
     });
