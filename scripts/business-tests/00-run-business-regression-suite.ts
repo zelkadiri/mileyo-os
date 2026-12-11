@@ -142,6 +142,7 @@ const BUSINESS_SUITES = [
   "122-nbd-double-advance-webhook.test.ts",
   "122-billing-attempt-origin-time.test.ts",
   "123-recovery-async-claim-stuck.test.ts",
+  "125-portal-nbd-display-timezone.test.ts",
 ];
 
 const LEGACY_SUITES = [

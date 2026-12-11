@@ -1,3 +1,4 @@
+import { SUBSCRIPTION_CYCLE_TIMEZONE } from "../../constants/subscriptionCycle";
 import {
   getTerminalStatusBadgeClass,
   type PortalSubscriptionState,
@@ -19,14 +20,172 @@ import {
 export { escapeHtml, scriptJson };
 export { getSelectedMealsFromJson as getSelectedMeals };
 
-export const formatFrenchDateTime = (isoDate: string) =>
-  new Date(isoDate).toLocaleString("fr-FR", {
+/** Civil calendar date `YYYY-MM-DD` — not a UTC instant. */
+const CALENDAR_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const PORTAL_DISPLAY_LOCALE = "fr-FR" as const;
+
+/**
+ * Format a customer-facing calendar date from a UTC instant (e.g. NBD).
+ * Always renders in Europe/Paris so SSR on a UTC host matches métier.
+ * Pure `YYYY-MM-DD` values are treated as civil dates (no instant shift).
+ */
+export const formatFrenchDate = (isoDate: string) => {
+  const trimmed = isoDate?.trim();
+  if (!trimmed) {
+    return "";
+  }
+
+  if (CALENDAR_DATE_RE.test(trimmed)) {
+    const [year, month, day] = trimmed.split("-").map(Number);
+    const utcNoon = new Date(Date.UTC(year, month - 1, day, 12));
+    if (Number.isNaN(utcNoon.getTime())) {
+      return "";
+    }
+    return utcNoon.toLocaleDateString(PORTAL_DISPLAY_LOCALE, {
+      dateStyle: "long",
+      timeZone: "UTC",
+    });
+  }
+
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+
+  return date.toLocaleDateString(PORTAL_DISPLAY_LOCALE, {
+    dateStyle: "long",
+    timeZone: SUBSCRIPTION_CYCLE_TIMEZONE,
+  });
+};
+
+export const formatFrenchDateTime = (isoDate: string) => {
+  const trimmed = isoDate?.trim();
+  if (!trimmed) {
+    return "";
+  }
+
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+
+  return date.toLocaleString(PORTAL_DISPLAY_LOCALE, {
     dateStyle: "long",
     timeStyle: "short",
+    timeZone: SUBSCRIPTION_CYCLE_TIMEZONE,
   });
+};
 
-export const formatFrenchDate = (isoDate: string) =>
-  new Date(isoDate).toLocaleDateString("fr-FR", { dateStyle: "long" });
+/** Customer-facing value when pause suspends the next charge announcement. */
+export const PORTAL_PAUSED_BILLING_VALUE = "Suspendu";
+
+/** Customer-facing pause billing copy — presentation only. */
+export const PORTAL_PAUSED_BILLING_MESSAGE =
+  "Vous ne serez pas prélevé tant que votre abonnement est en pause.";
+
+/** Idle pause hint above the resume CTA — no charge date. */
+export const PORTAL_PAUSED_RESUME_HINT =
+  "Vous pouvez réactiver votre abonnement à tout moment.";
+
+/** Hero delivery copy when pause has no confirmed BoxOrder delivery. */
+export const PORTAL_PAUSED_DELIVERY_NONE_VALUE = "Aucune livraison programmée";
+
+/**
+ * True when the portal may announce a normal next-billing date.
+ * Paused / resume_processing must not surface a charge date as if active.
+ */
+export const shouldAnnouncePortalNextBillingDate = (
+  portalState: PortalSubscriptionState,
+) => portalState === "active";
+
+/**
+ * Hero delivery while paused: only when portal-data already attached a
+ * BoxOrder-backed delivery date. Cutoff alone is never payment proof.
+ */
+export const shouldShowPortalPausedHeroDeliveryDate = (selection: {
+  nextScheduledDeliveryDate: string | null;
+  portalState: PortalSubscriptionState;
+}) => {
+  if (selection.portalState === "active") {
+    return Boolean(selection.nextScheduledDeliveryDate);
+  }
+
+  if (
+    selection.portalState === "paused" ||
+    selection.portalState === "resume_processing"
+  ) {
+    return Boolean(selection.nextScheduledDeliveryDate);
+  }
+
+  return false;
+};
+
+/**
+ * Display-only delivery date.
+ * ACTIVE → projected effective NSDD.
+ * PAUSED / resume_processing → only a confirmed paid BoxOrder date (never cutoff).
+ * Does not mutate stored NSDD / NBD.
+ */
+export const resolvePortalPausedDisplayDeliveryDate = ({
+  confirmedBoxOrderDeliveryDate,
+  effectiveDeliveryDate,
+  portalState,
+}: {
+  confirmedBoxOrderDeliveryDate: string | null;
+  effectiveDeliveryDate: string | null;
+  portalState: PortalSubscriptionState;
+}): string | null => {
+  if (portalState === "active") {
+    return effectiveDeliveryDate;
+  }
+
+  if (
+    portalState === "paused" ||
+    portalState === "resume_processing"
+  ) {
+    return confirmedBoxOrderDeliveryDate;
+  }
+
+  return effectiveDeliveryDate;
+};
+
+/** Minimal BoxOrder fields required to prove a confirmed paid kitchen delivery. */
+export type PortalBoxOrderDeliveryProof = {
+  cancelledAt?: Date | string | null;
+  financialStatus?: string | null;
+  scheduledDeliveryDate?: string | null;
+  simulated?: boolean | null;
+};
+
+/**
+ * Presence of a BoxOrder row is not enough.
+ * Requires a non-cancelled, non-simulated order with a real payment status
+ * (`paid` or kitchen `complimentary`). Unpaid / pending / voided / refunded
+ * never unlock a paused delivery announcement.
+ */
+export const resolveConfirmedPaidBoxOrderDeliveryDate = (
+  order: PortalBoxOrderDeliveryProof | null | undefined,
+): string | null => {
+  if (!order?.scheduledDeliveryDate) {
+    return null;
+  }
+
+  if (order.simulated === true) {
+    return null;
+  }
+
+  if (order.cancelledAt != null && String(order.cancelledAt) !== "") {
+    return null;
+  }
+
+  const status = (order.financialStatus ?? "").trim().toLowerCase();
+  if (status === "paid" || status === "complimentary") {
+    return order.scheduledDeliveryDate;
+  }
+
+  return null;
+};
 
 /**
  * Customer-facing delivery window derived from the business Thursday date.

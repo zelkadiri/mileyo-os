@@ -32,6 +32,12 @@ import {
   getTerminalStatusBadgeClass,
   getUpcomingTabEmptyMessage,
   isPortalForecastEligible,
+  PORTAL_PAUSED_BILLING_MESSAGE,
+  PORTAL_PAUSED_BILLING_VALUE,
+  PORTAL_PAUSED_DELIVERY_NONE_VALUE,
+  PORTAL_PAUSED_RESUME_HINT,
+  shouldAnnouncePortalNextBillingDate,
+  shouldShowPortalPausedHeroDeliveryDate,
   titlesToQuantities,
 } from "./portal-formatters";
 import { portalClientScript } from "./portal-client";
@@ -494,6 +500,17 @@ const renderComplimentaryDeliveryNotice = (selection: PortalSelection) => {
 };
 
 const renderHeroDelivery = (selection: PortalSelection) => {
+  const isPausedLike =
+    selection.portalState === "paused" ||
+    selection.portalState === "resume_processing";
+
+  if (isPausedLike && !shouldShowPortalPausedHeroDeliveryDate(selection)) {
+    return `<div class="hero-delivery">
+        <span class="hero-delivery-label">Livraison</span>
+        <span class="hero-delivery-value hero-delivery-value--pending">${escapeHtml(PORTAL_PAUSED_DELIVERY_NONE_VALUE)}</span>
+      </div>`;
+  }
+
   const deliveryLabel = formatScheduledDeliveryLabel(
     selection.nextScheduledDeliveryDate,
   );
@@ -512,9 +529,18 @@ const renderHeroDelivery = (selection: PortalSelection) => {
 };
 
 const renderSubscriptionSecondary = (selection: PortalSelection) => {
-  const billingValue = selection.nextBillingDate
-    ? escapeHtml(formatFrenchDate(selection.nextBillingDate))
-    : `<span class="subscription-secondary-value--pending">À confirmer</span>`;
+  const announceBilling = shouldAnnouncePortalNextBillingDate(
+    selection.portalState,
+  );
+  const billingValue = !announceBilling
+    ? `<span class="status-badge active subscription-billing-suspended">${escapeHtml(PORTAL_PAUSED_BILLING_VALUE)}</span>`
+    : selection.nextBillingDate
+      ? escapeHtml(formatFrenchDate(selection.nextBillingDate))
+      : `<span class="subscription-secondary-value--pending">À confirmer</span>`;
+  const pausedBillingNote =
+    selection.portalState === "paused"
+      ? `<p class="subscription-billing-pause-note">${escapeHtml(PORTAL_PAUSED_BILLING_MESSAGE)}</p>`
+      : "";
 
   return `<div class="subscription-secondary-facts">
       <div class="subscription-plan-group">
@@ -535,6 +561,7 @@ const renderSubscriptionSecondary = (selection: PortalSelection) => {
         <div class="subscription-billing-next">
           <span class="subscription-secondary-label">Prochain prélèvement</span>
           <span class="subscription-secondary-value">${billingValue}</span>
+          ${pausedBillingNote}
         </div>
       </div>
     </div>`;
@@ -543,10 +570,15 @@ const renderSubscriptionSecondary = (selection: PortalSelection) => {
 const renderPendingBoxChangeNotice = (
   pending: PortalPendingBoxChange,
   currentMealsCount: number,
+  options?: { announceBillingDate?: boolean },
 ) => {
-  const timingLabel = pending.effectiveBillingDate
-    ? `À partir de votre prochain prélèvement du ${formatFrenchDate(pending.effectiveBillingDate)}`
-    : "À partir du prochain cycle";
+  const announceBillingDate = options?.announceBillingDate !== false;
+  const timingLabel =
+    announceBillingDate && pending.effectiveBillingDate
+      ? `À partir de votre prochain prélèvement du ${formatFrenchDate(pending.effectiveBillingDate)}`
+      : announceBillingDate
+        ? "À partir du prochain cycle"
+        : "À la reprise de votre abonnement";
   const explainCopy =
     pending.mealsCount < currentMealsCount
       ? buildBoxChangeDowngradeNotice({
@@ -608,9 +640,7 @@ const renderNextBoxCard = ({
     : "Reprendre mon abonnement";
   const resumeNote = resumeRequiresPayment
     ? "Votre prochaine box sera débitée immédiatement après confirmation."
-    : selection.nextBillingDate
-      ? `Votre prochain prélèvement reste prévu le ${formatFrenchDate(selection.nextBillingDate)}.`
-      : "Votre abonnement sera repris sans prélèvement immédiat.";
+    : PORTAL_PAUSED_RESUME_HINT;
 
   const mealEditorOpenByDefault =
     isPaused && !isResumeProcessing && !isSubscriptionControlBlocked;
@@ -808,7 +838,15 @@ const renderNextBoxCard = ({
       <div class="subscription-secondary">
         <p class="subscription-secondary-title">Votre formule</p>
         ${renderSubscriptionSecondary(selection)}
-        ${pending ? renderPendingBoxChangeNotice(pending, selection.mealsCount) : ""}
+        ${
+          pending
+            ? renderPendingBoxChangeNotice(pending, selection.mealsCount, {
+                announceBillingDate: shouldAnnouncePortalNextBillingDate(
+                  selection.portalState,
+                ),
+              })
+            : ""
+        }
       </div>
       </section>
       ${

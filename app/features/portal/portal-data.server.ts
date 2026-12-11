@@ -19,6 +19,7 @@ import {
 } from "../../services/subscriptionModificationBlock.server";
 import { fetchSubscriptionContractCurrentVariantId } from "../../services/subscriptionContractBoxChange.server";
 import {
+  findBoxOrderForEffectiveDelivery,
   getPendingSubscriptionBoxChange,
   isRecoveryBlockingBoxChange,
   resolveCurrentDeliveryCoverage,
@@ -62,6 +63,8 @@ import {
   extractOrderStatusUrl,
   getSelectedMeals,
   isPortalForecastEligible,
+  resolveConfirmedPaidBoxOrderDeliveryDate,
+  resolvePortalPausedDisplayDeliveryDate,
 } from "./portal-formatters";
 import {
   buildPortalHistoryOrderFilters,
@@ -477,14 +480,17 @@ export const loadPortalData = async ({
           ? getPortalV2BoxTitle(currentBox.mealCount)
           : reconciled.boxTitle;
 
-        const [{ locked: boxChangeAppliesNextCycle }, pendingRecord] =
-          await Promise.all([
-            resolveCurrentDeliveryCoverage({ selection: reconciled }),
-            getPendingSubscriptionBoxChange({
-              shop,
-              subscriptionMealSelectionId: reconciled.id,
-            }),
-          ]);
+        const [deliveryCoverage, pendingRecord] = await Promise.all([
+          resolveCurrentDeliveryCoverage({
+            now: cutoffNow,
+            selection: reconciled,
+          }),
+          getPendingSubscriptionBoxChange({
+            shop,
+            subscriptionMealSelectionId: reconciled.id,
+          }),
+        ]);
+        const boxChangeAppliesNextCycle = deliveryCoverage.locked;
 
         const deliveryAddress = await buildDeliveryAddressState({
           admin,
@@ -578,10 +584,61 @@ export const loadPortalData = async ({
         });
 
         // Paused voluntary resume: never surface a stale past NBD as "next charge".
+        // NBD remains in DB for resume; render layer hides it while paused.
         const displayNextBillingDate =
           reconciled.status === "paused" && !resumeUi.resumeRequiresPayment
             ? (resumeUi.resumeDisplayNextBillingDate?.toISOString() ?? null)
             : (reconciled.nextBillingDate?.toISOString() ?? null);
+
+        // Confirmed delivery = paid BoxOrder only (never cutoff / NSDD / mere row).
+        const boxOrderDeliverySelect = {
+          cancelledAt: true,
+          financialStatus: true,
+          scheduledDeliveryDate: true,
+          simulated: true,
+        } as const;
+        let confirmedBoxOrderDeliveryDate: string | null = null;
+        if (deliveryCoverage.matchingBoxOrderId) {
+          const confirmedOrder = await prisma.boxOrder.findUnique({
+            select: boxOrderDeliverySelect,
+            where: { id: deliveryCoverage.matchingBoxOrderId },
+          });
+          confirmedBoxOrderDeliveryDate =
+            resolveConfirmedPaidBoxOrderDeliveryDate(confirmedOrder);
+        } else {
+          // Projected effective date may differ from stored NSDD after pause;
+          // probe the stored Thursday, then re-validate payment status.
+          const storedDeliveryDate =
+            reconciled.nextScheduledDeliveryDate ?? null;
+          if (
+            storedDeliveryDate &&
+            storedDeliveryDate !== deliveryCoverage.effectiveDeliveryDate
+          ) {
+            const storedOrderMatch = await findBoxOrderForEffectiveDelivery({
+              effectiveDeliveryDate: storedDeliveryDate,
+              selectionId: reconciled.id,
+              shop,
+            });
+            if (storedOrderMatch?.id) {
+              const storedOrder = await prisma.boxOrder.findUnique({
+                select: boxOrderDeliverySelect,
+                where: { id: storedOrderMatch.id },
+              });
+              confirmedBoxOrderDeliveryDate =
+                resolveConfirmedPaidBoxOrderDeliveryDate(storedOrder);
+            }
+          }
+        }
+
+        const displayDeliveryDate = resolvePortalPausedDisplayDeliveryDate({
+          confirmedBoxOrderDeliveryDate,
+          effectiveDeliveryDate: effectiveNextScheduledDeliveryDate ?? null,
+          portalState,
+        });
+        const displayDeliveryCutoff = getDeliveryCutoffStatus(
+          displayDeliveryDate,
+          cutoffNow,
+        );
 
         return {
           legacy: null,
@@ -604,18 +661,11 @@ export const loadPortalData = async ({
                 )
               : null,
             deliveryAddress,
-            deliveryCutoff: (() => {
-              const cutoff = getDeliveryCutoffStatus(
-                effectiveNextScheduledDeliveryDate,
-                cutoffNow,
-              );
-
-              return {
-                deadlineLabel: cutoff.deadlineLabel,
-                isKnown: cutoff.isKnown,
-                isPassed: cutoff.isPassed,
-              };
-            })(),
+            deliveryCutoff: {
+              deadlineLabel: displayDeliveryCutoff.deadlineLabel,
+              isKnown: displayDeliveryCutoff.isKnown,
+              isPassed: displayDeliveryCutoff.isPassed,
+            },
             boxSubscriptionPrice,
             boxTitle,
             complimentaryDelivery: await (async () => {
@@ -645,8 +695,7 @@ export const loadPortalData = async ({
             objective,
             objectiveLabel: getPortalObjectiveLabel(objective),
             nextBillingDate: displayNextBillingDate,
-            nextScheduledDeliveryDate:
-              effectiveNextScheduledDeliveryDate ?? null,
+            nextScheduledDeliveryDate: displayDeliveryDate,
             pendingBoxChange,
             paymentUpdateAvailable,
             paymentUpdateUnavailableReason,

@@ -724,6 +724,20 @@ body {
   gap: 3px;
 }
 
+.subscription-billing-pause-note {
+  color: var(--mileyo-muted);
+  font-size: 0.82rem;
+  font-weight: 500;
+  line-height: 1.4;
+  margin: 4px 0 0;
+}
+
+.subscription-billing-next .subscription-billing-suspended {
+  display: inline-flex;
+  margin: 0;
+  width: fit-content;
+}
+
 .subscription-secondary-label {
   color: var(--mileyo-muted);
   font-size: 0.72rem;
