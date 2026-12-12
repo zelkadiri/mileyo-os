@@ -723,7 +723,18 @@ export const handleOrdersCreateWebhook = async ({
     }
 
     try {
+      const claimForOrder = await db.subscriptionBillingCycleClaim.findFirst({
+        orderBy: { updatedAt: "desc" },
+        where: {
+          OR: [
+            { shopifyOrderId },
+            { shopifyOrderId: `gid://shopify/Order/${shopifyOrderId}` },
+          ],
+          subscriptionMealSelectionId: matchedSelection.id,
+        },
+      });
       await closeRecoveryOnSuccessfulOrder({
+        billingCycleKey: claimForOrder?.billingCycleKey ?? null,
         orderId: shopifyOrderId,
         selectionId: matchedSelection.id,
       });

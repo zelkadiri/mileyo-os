@@ -41,6 +41,8 @@ import { computeNextSubscriptionCycleRetryAt } from "../utils/subscriptionCycleB
 import { captureTechnicalError } from "./observability/captureTechnicalError.server";
 import { isSubscriptionBillingIncidentHeld } from "../constants/subscriptionBillingIncidentHold";
 import {
+  findBillingCycleClaimByBillingAttemptId,
+  findBillingCycleClaimByShopifyCycle,
   reconcileBillingCycleClaimOnConfirmedFailure,
   rotateClaimIdempotencyKeyAfterConfirmedFailure,
 } from "./subscriptionBillingCycleClaim.server";
@@ -48,10 +50,14 @@ import {
   BILLING_CYCLE_CLAIM_SOURCE,
   prepareCanonicalCycleBilling,
 } from "./subscriptionBillingGate.server";
-import { resolveBillableShopifyCycle } from "./shopifySubscriptionBillingCycle.server";
+import {
+  fetchShopifyBillingCycles,
+  resolveHistoricalAttemptedCycle,
+} from "./shopifySubscriptionBillingCycle.server";
 import {
   buildBillingCycleKeyFromShopifyCycle,
   buildRecoveryBillingIdempotencyKey,
+  extractShopifyCycleIndexFromBillingKey,
 } from "../utils/subscriptionBillingCycleKeys";
 import {
   fetchShopifyBillingAttempt,
@@ -450,7 +456,13 @@ export const sendPaymentUpdateEmailForSelection = async ({
   return { ok: true, sentAt };
 };
 
-const trySendMileyoPaymentFailedEmail = async ({
+/**
+ * Legacy sync sender kept after EmailEvent cutover (payment_failed outbox).
+ * Active path: ensureAndProcessEmailEventImmediately → paymentFailedEmailEventHandler.
+ * Exported so the helper remains callable without being dead code; do not re-wire
+ * into scheduleRecoveryAfterFailure (would double-send).
+ */
+export const trySendMileyoPaymentFailedEmail = async ({
   recovery,
   selection,
 }: {
@@ -753,8 +765,8 @@ export const processBillingAttemptFailure = async ({
     return { action: "ignored_resume" };
   }
 
-  if (!selection.nextBillingDate || !selection.subscriptionContractId) {
-    console.log("[BILLING] recovery skipped — missing NBD or contract", {
+  if (!selection.subscriptionContractId) {
+    console.log("[BILLING] recovery skipped — missing contract", {
       billingAttemptId,
       selectionId: selection.id,
       source,
@@ -762,34 +774,123 @@ export const processBillingAttemptFailure = async ({
     return { action: "ignored_resume" };
   }
 
-  const resolvedCycle = await resolveBillableShopifyCycle({
-    admin,
-    nextBillingDate: selection.nextBillingDate,
-    subscriptionContractId: selection.subscriptionContractId,
+  // Historical failure identity must never use mutable nextBillingDate.
+  // Truth order: billingAttemptId → claim canonique → fail closed.
+  let cycles;
+  try {
+    cycles = await fetchShopifyBillingCycles({
+      admin,
+      subscriptionContractId: selection.subscriptionContractId,
+    });
+  } catch (error) {
+    console.log("[BILLING] recovery fail-closed — cycles unreadable", {
+      billingAttemptId,
+      error: error instanceof Error ? error.message : error,
+      selectionId: selection.id,
+      source,
+    });
+    captureTechnicalError(error, {
+      billingAttemptId,
+      errorCode: "recovery_fail_closed_cycles_unreadable",
+      selectionId: selection.id,
+      shop: selection.shop,
+      source: "payment_recovery",
+      subscriptionContractId: selection.subscriptionContractId,
+    });
+    return { action: "ignored_resume" };
+  }
+
+  const claimFromAttempt = billingAttemptId
+    ? await findBillingCycleClaimByBillingAttemptId({
+        billingAttemptId,
+        selectionId: selection.id,
+      })
+    : null;
+
+  const claimCycleIndex = claimFromAttempt
+    ? extractShopifyCycleIndexFromBillingKey(claimFromAttempt.billingCycleKey)
+    : null;
+
+  const historical = resolveHistoricalAttemptedCycle({
+    billingAttemptId,
+    claimBillingCycleDueAt: claimFromAttempt?.billingCycleDueAt ?? null,
+    claimBillingCycleKey: claimFromAttempt?.billingCycleKey ?? null,
+    claimCycleIndex,
+    cycles,
   });
 
-  if (resolvedCycle.action === "block_unresolvable") {
-    console.log("[BILLING] recovery skipped — Shopify cycle unresolvable", {
+  if (historical.action === "fail_closed") {
+    console.log("[BILLING] recovery fail-closed — cycle identity ambiguous", {
       billingAttemptId,
-      reason: resolvedCycle.reason,
+      liveNextBillingDate: selection.nextBillingDate?.toISOString() ?? null,
+      reason: historical.reason,
       selectionId: selection.id,
       source,
     });
+    // Refused payment must not become a silent no-follow-up: alert + leave claim
+    // for RO reconciliation (class 6 / ambiguous). Do not invent a cycle via NBD.
+    captureTechnicalError(
+      new Error(
+        `recovery_fail_closed_cycle_identity: ${historical.reason}`,
+      ),
+      {
+        billingAttemptId,
+        errorCode: "recovery_fail_closed_cycle_identity",
+        liveNextBillingDate: selection.nextBillingDate?.toISOString() ?? null,
+        reason: historical.reason,
+        selectionId: selection.id,
+        shop: selection.shop,
+        source: "payment_recovery",
+        subscriptionContractId: selection.subscriptionContractId,
+      },
+    );
     return { action: "ignored_resume" };
   }
 
-  if (resolvedCycle.action === "already_paid") {
+  const shopifyCycleIndex = historical.shopifyCycleIndex;
+  const cycleSnapshot = cycles.find(
+    (cycle) => cycle.cycleIndex === shopifyCycleIndex,
+  );
+
+  if (!cycleSnapshot) {
+    console.log("[BILLING] recovery fail-closed — resolved cycle missing", {
+      billingAttemptId,
+      selectionId: selection.id,
+      shopifyCycleIndex,
+      source,
+    });
+    captureTechnicalError(
+      new Error(
+        `recovery_fail_closed_cycle_missing: c${shopifyCycleIndex}`,
+      ),
+      {
+        billingAttemptId,
+        errorCode: "recovery_fail_closed_cycle_missing",
+        selectionId: selection.id,
+        shop: selection.shop,
+        shopifyCycleIndex,
+        source: "payment_recovery",
+        subscriptionContractId: selection.subscriptionContractId,
+      },
+    );
+    return { action: "ignored_resume" };
+  }
+
+  // A later successful payment on this same attempt / cycle must not open recovery.
+  if (cycleSnapshot.successfulAttempts.length > 0) {
+    const paidBySameAttempt = billingAttemptId
+      ? cycleSnapshot.successfulAttempts.some(
+          (attempt) => attempt.id === billingAttemptId,
+        )
+      : false;
     console.log("[BILLING] recovery skipped — cycle already paid on Shopify", {
       billingAttemptId,
+      paidBySameAttempt,
       selectionId: selection.id,
-      shopifyCycleIndex: resolvedCycle.shopifyCycleIndex,
+      shopifyCycleIndex,
       source,
+      successfulAttempts: cycleSnapshot.successfulAttempts.length,
     });
-    return { action: "ignored_resume" };
-  }
-
-  const shopifyCycleIndex = resolvedCycle.shopifyCycleIndex;
-  if (shopifyCycleIndex == null) {
     return { action: "ignored_resume" };
   }
 
@@ -838,6 +939,12 @@ export const processBillingAttemptFailure = async ({
     where: { id: selection.id },
   });
 
+  const dueBillingDate =
+    historical.billingCycleDueAt ??
+    (cycleSnapshot.billingAttemptExpectedDate
+      ? new Date(cycleSnapshot.billingAttemptExpectedDate)
+      : null);
+
   const recovery = await scheduleRecoveryAfterFailure({
     admin,
     billingCycleKey,
@@ -849,16 +956,19 @@ export const processBillingAttemptFailure = async ({
       paymentAt: null,
       status: "failure",
     },
-    dueBillingDate: selection.nextBillingDate,
+    dueBillingDate,
     selection,
   });
 
   console.log("[BILLING] recovery_scheduled", {
     billingAttemptId,
+    billingCycleKey,
     failureCount: recovery?.failureCount ?? null,
+    identitySource: historical.source,
     nextRetryAt: recovery?.nextRetryAt?.toISOString() ?? null,
     recoveryStatus: recovery?.status ?? null,
     selectionId: selection.id,
+    shopifyCycleIndex,
     source,
   });
 
@@ -999,7 +1109,14 @@ export const reconcileSelectionBillingAttemptState = async ({
     });
 
     if (!isResumeRenewalOrder(selection)) {
+      const claimForAttempt = selection.lastBillingAttemptId
+        ? await findBillingCycleClaimByBillingAttemptId({
+            billingAttemptId: selection.lastBillingAttemptId,
+            selectionId: selection.id,
+          })
+        : null;
       await closeRecoveryOnSuccessfulOrder({
+        billingCycleKey: claimForAttempt?.billingCycleKey ?? null,
         orderId,
         selectionId: selection.id,
       });
@@ -1096,20 +1213,54 @@ export const handleAutomaticBillingFailure = async ({
 };
 
 export const closeRecoveryOnSuccessfulOrder = async ({
+  billingCycleKey = null,
   orderId,
   selectionId,
 }: {
+  /** When known, only close the recovery for the cycle actually paid. */
+  billingCycleKey?: string | null;
   orderId: string;
   selectionId: string;
 }) => {
   const openRecoveries = await db.subscriptionPaymentRecovery.findMany({
     where: {
+      ...(billingCycleKey ? { billingCycleKey } : {}),
       status: { in: [...ACTIVE_RECOVERY_STATUSES, RECOVERY_STATUS.FINAL_FAILED] },
       subscriptionMealSelectionId: selectionId,
     },
   });
 
   if (openRecoveries.length === 0) {
+    if (billingCycleKey) {
+      console.log(
+        "[paymentRecovery] no open recovery for paid cycle — left other cycles untouched",
+        { billingCycleKey, orderId, selectionId },
+      );
+    }
+    return;
+  }
+
+  if (!billingCycleKey && openRecoveries.length > 1) {
+    console.log(
+      "[paymentRecovery] closeRecovery ambiguous without billingCycleKey — fail-closed, no mass close",
+      {
+        orderId,
+        openRecoveryKeys: openRecoveries.map((recovery) => recovery.billingCycleKey),
+        selectionId,
+      },
+    );
+    captureTechnicalError(
+      new Error(
+        "recovery_fail_closed_close_ambiguous: multiple open recoveries without billingCycleKey",
+      ),
+      {
+        errorCode: "recovery_fail_closed_close_ambiguous",
+        openRecoveryKeys: openRecoveries.map((recovery) => recovery.billingCycleKey),
+        orderId,
+        selectionId,
+        source: "payment_recovery",
+      },
+    );
     return;
   }
 
@@ -1125,6 +1276,7 @@ export const closeRecoveryOnSuccessfulOrder = async ({
   });
 
   console.log("[paymentRecovery] recovery closed after successful order", {
+    billingCycleKey,
     orderId,
     recoveredCount: updateResult.count,
     selectionId,
@@ -1172,7 +1324,13 @@ export const closeRecoveryOnSuccessfulOrder = async ({
   }
 };
 
-const trySendMileyoPaymentRecoveredEmail = async ({
+/**
+ * Legacy sync sender kept after EmailEvent cutover (payment_recovered outbox).
+ * Active path: closeRecoveryOnSuccessfulOrder → ensureAndProcessEmailEventImmediately.
+ * Exported so the helper remains callable without being dead code; do not re-wire
+ * into closeRecoveryOnSuccessfulOrder (would double-send).
+ */
+export const trySendMileyoPaymentRecoveredEmail = async ({
   orderId,
   recoveries,
   selectionId,
@@ -1613,6 +1771,7 @@ export const processDueRecoveryRetries = async (
 
         if (orderId) {
           await closeRecoveryOnSuccessfulOrder({
+            billingCycleKey: workingRecovery.billingCycleKey,
             orderId,
             selectionId: selection.id,
           });
@@ -1878,7 +2037,75 @@ export const processDueRecoveryRetries = async (
         continue;
       }
 
-      if (!billableSelection.nextBillingDate) {
+      const recoveryCycleIndex = extractShopifyCycleIndexFromBillingKey(
+        workingRecovery.billingCycleKey,
+      );
+      if (recoveryCycleIndex == null) {
+        console.log(
+          "[paymentRecovery] skipped — recovery billingCycleKey has no cycleIndex",
+          {
+            billingCycleKey: workingRecovery.billingCycleKey,
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+          },
+        );
+        pushRecoveryDiagnostic(summary, {
+          ...diagnosticBase,
+          branch: "cycle_claim_blocks_retry",
+        });
+        summary.skipped += 1;
+        continue;
+      }
+
+      const recoveryClaim = await findBillingCycleClaimByShopifyCycle(
+        billableSelection.id,
+        recoveryCycleIndex,
+      );
+      const dueFromClaim = recoveryClaim?.billingCycleDueAt ?? null;
+
+      let dueForRetry = dueFromClaim;
+      if (!dueForRetry) {
+        try {
+          const cycles = await fetchShopifyBillingCycles({
+            admin,
+            subscriptionContractId: billableSelection.subscriptionContractId,
+          });
+          const snapshot = cycles.find(
+            (cycle) => cycle.cycleIndex === recoveryCycleIndex,
+          );
+          dueForRetry = snapshot?.billingAttemptExpectedDate
+            ? new Date(snapshot.billingAttemptExpectedDate)
+            : null;
+        } catch (error) {
+          console.log("[paymentRecovery] skipped — cycles unreadable for retry", {
+            error: error instanceof Error ? error.message : error,
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+          });
+          pushRecoveryDiagnostic(summary, {
+            ...diagnosticBase,
+            branch: "cycle_claim_blocks_retry",
+          });
+          summary.skipped += 1;
+          continue;
+        }
+      }
+
+      if (!dueForRetry) {
+        console.log(
+          "[paymentRecovery] skipped — no immutable due for recovery cycle",
+          {
+            liveNextBillingDate:
+              billableSelection.nextBillingDate?.toISOString() ?? null,
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+            shopifyCycleIndex: recoveryCycleIndex,
+          },
+        );
+        pushRecoveryDiagnostic(summary, {
+          ...diagnosticBase,
+          branch: "cycle_claim_blocks_retry",
+        });
         summary.skipped += 1;
         continue;
       }
@@ -1886,12 +2113,48 @@ export const processDueRecoveryRetries = async (
       const prepared = await prepareCanonicalCycleBilling({
         admin,
         checkoutShopifyOrderId: billableSelection.shopifyOrderId,
-        nextBillingDate: billableSelection.nextBillingDate,
+        nextBillingDate: dueForRetry,
         selectionId: billableSelection.id,
         shop,
         source: BILLING_CYCLE_CLAIM_SOURCE.RECOVERY,
         subscriptionContractId: billableSelection.subscriptionContractId,
       });
+
+      if (
+        (prepared.action === "proceed" || prepared.action === "already_paid") &&
+        prepared.shopifyCycleIndex !== recoveryCycleIndex
+      ) {
+        console.log(
+          "[paymentRecovery] fail-closed — gate resolved different cycle than recovery key",
+          {
+            gateCycleIndex: prepared.shopifyCycleIndex,
+            recoveryCycleIndex,
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+          },
+        );
+        captureTechnicalError(
+          new Error(
+            `recovery_fail_closed_gate_mismatch: gate=c${prepared.shopifyCycleIndex} recovery=c${recoveryCycleIndex}`,
+          ),
+          {
+            errorCode: "recovery_fail_closed_gate_mismatch",
+            gateCycleIndex: prepared.shopifyCycleIndex,
+            recoveryCycleIndex,
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+            shop,
+            source: "payment_recovery",
+            subscriptionContractId: billableSelection.subscriptionContractId,
+          },
+        );
+        pushRecoveryDiagnostic(summary, {
+          ...diagnosticBase,
+          branch: "cycle_claim_blocks_retry",
+        });
+        summary.skipped += 1;
+        continue;
+      }
 
       if (prepared.action === "already_paid") {
         console.log("[paymentRecovery] skipped — cycle already paid", {
@@ -1902,6 +2165,7 @@ export const processDueRecoveryRetries = async (
         });
         if (prepared.cycle.successfulAttempts[0]?.orderId) {
           await closeRecoveryOnSuccessfulOrder({
+            billingCycleKey: workingRecovery.billingCycleKey,
             orderId: prepared.cycle.successfulAttempts[0].orderId,
             selectionId: selection.id,
           });
@@ -1932,7 +2196,7 @@ export const processDueRecoveryRetries = async (
 
       let retryIdempotencyKey = prepared.claim.idempotencyKey;
       let billingCycleClaimId = prepared.claim.id;
-      let shopifyCycleIndex = prepared.shopifyCycleIndex;
+      const shopifyCycleIndex = prepared.shopifyCycleIndex;
 
       if (prepared.claim.status === "failed") {
         const rotated = await rotateClaimIdempotencyKeyAfterConfirmedFailure({
@@ -1972,7 +2236,7 @@ export const processDueRecoveryRetries = async (
         admin,
         billingCycle: prepared.cycle,
         billingCycleClaimId,
-        dueBillingDate: billableSelection.nextBillingDate,
+        dueBillingDate: dueForRetry,
         idempotencyKey: retryIdempotencyKey,
         selectionId: billableSelection.id,
         shop,
@@ -1984,6 +2248,7 @@ export const processDueRecoveryRetries = async (
 
       if (billingResult.status === "success" && billingResult.orderId) {
         await closeRecoveryOnSuccessfulOrder({
+          billingCycleKey: workingRecovery.billingCycleKey,
           orderId: billingResult.orderId,
           selectionId: selection.id,
         });
@@ -2040,7 +2305,7 @@ export const processDueRecoveryRetries = async (
           admin,
           billingCycleKey: workingRecovery.billingCycleKey,
           billingResult,
-          dueBillingDate: selection.nextBillingDate,
+          dueBillingDate: dueForRetry,
           selection,
         });
 

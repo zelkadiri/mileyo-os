@@ -542,7 +542,9 @@ export const handleSubscriptionBillingAttemptSuccessWebhook = async ({
 
   if (!isResumeRenewalOrder(selection)) {
     // Recovery close must run even when NBD advance is skipped/idempotent.
+    // Scope to the paid cycle when known — never close a sibling cycle recovery.
     await closeRecoveryOnSuccessfulOrder({
+      billingCycleKey: claim?.billingCycleKey ?? null,
       orderId: resolved.orderId,
       selectionId: selection.id,
     });

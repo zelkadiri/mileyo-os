@@ -435,6 +435,178 @@ export const resolveBillableShopifyCycle = async ({
   return classifyBillableShopifyCycle({ cycles, nextBillingDate, now });
 };
 
+export type IdentifyCycleByBillingAttemptResult =
+  | {
+      action: "found";
+      cycle: ShopifyBillingCycleSnapshot;
+      shopifyCycleIndex: number;
+      attempt: ShopifyBillingCycleAttemptSummary;
+    }
+  | {
+      action: "ambiguous";
+      reason: string;
+      shopifyCycleIndexes: number[];
+    }
+  | {
+      action: "not_found";
+      reason: string;
+    };
+
+/**
+ * Identify the Shopify cycle that owns a historical billingAttemptId.
+ * Never uses mutable nextBillingDate — attempt id is the source of truth.
+ */
+export const identifyShopifyCycleByBillingAttemptId = ({
+  billingAttemptId,
+  cycles,
+}: {
+  billingAttemptId: string;
+  cycles: ShopifyBillingCycleSnapshot[];
+}): IdentifyCycleByBillingAttemptResult => {
+  const trimmed = billingAttemptId.trim();
+  if (!trimmed) {
+    return {
+      action: "not_found",
+      reason: "billingAttemptId vide — identification historique impossible.",
+    };
+  }
+
+  const matches: Array<{
+    attempt: ShopifyBillingCycleAttemptSummary;
+    cycle: ShopifyBillingCycleSnapshot;
+  }> = [];
+
+  for (const cycle of cycles) {
+    for (const attempt of cycle.attempts) {
+      if (attempt.id === trimmed) {
+        matches.push({ attempt, cycle });
+      }
+    }
+  }
+
+  if (matches.length === 0) {
+    return {
+      action: "not_found",
+      reason: `Aucun cycle Shopify ne contient billingAttemptId=${trimmed}.`,
+    };
+  }
+
+  const uniqueIndexes = Array.from(
+    new Set(matches.map((match) => match.cycle.cycleIndex)),
+  );
+  if (uniqueIndexes.length > 1) {
+    return {
+      action: "ambiguous",
+      reason: `billingAttemptId=${trimmed} présent dans plusieurs cycles (${uniqueIndexes
+        .map((index) => `c${index}`)
+        .join(", ")}). Fail-closed.`,
+      shopifyCycleIndexes: uniqueIndexes,
+    };
+  }
+
+  const hit = matches[0]!;
+  return {
+    action: "found",
+    attempt: hit.attempt,
+    cycle: hit.cycle,
+    shopifyCycleIndex: hit.cycle.cycleIndex,
+  };
+};
+
+export type ResolveHistoricalAttemptedCycleResult =
+  | {
+      action: "resolved";
+      billingCycleDueAt: Date | null;
+      shopifyCycleIndex: number;
+      source:
+        | "billing_attempt_id"
+        | "claim_billing_attempt_id"
+        | "claim_cycle_key";
+    }
+  | {
+      action: "fail_closed";
+      reason: string;
+    };
+
+/**
+ * Resolve the cycle actually attempted for a historical payment event.
+ * Priority: billingAttemptId in Shopify cycles → claim by attemptId →
+ * claim cycle key. Never falls back to live nextBillingDate.
+ */
+export const resolveHistoricalAttemptedCycle = ({
+  billingAttemptId,
+  claimBillingCycleDueAt = null,
+  claimBillingCycleKey = null,
+  claimCycleIndex = null,
+  cycles,
+}: {
+  billingAttemptId: string | null;
+  claimBillingCycleDueAt?: Date | null;
+  claimBillingCycleKey?: string | null;
+  claimCycleIndex?: number | null;
+  cycles: ShopifyBillingCycleSnapshot[];
+}): ResolveHistoricalAttemptedCycleResult => {
+  if (billingAttemptId) {
+    const byAttempt = identifyShopifyCycleByBillingAttemptId({
+      billingAttemptId,
+      cycles,
+    });
+
+    if (byAttempt.action === "found") {
+      if (
+        claimCycleIndex != null &&
+        claimCycleIndex !== byAttempt.shopifyCycleIndex
+      ) {
+        return {
+          action: "fail_closed",
+          reason: `Ambiguïté cycle: attempt→c${byAttempt.shopifyCycleIndex} vs claim→c${claimCycleIndex} (key=${claimBillingCycleKey ?? "n/a"}).`,
+        };
+      }
+
+      return {
+        action: "resolved",
+        billingCycleDueAt: claimBillingCycleDueAt,
+        shopifyCycleIndex: byAttempt.shopifyCycleIndex,
+        source: "billing_attempt_id",
+      };
+    }
+
+    if (byAttempt.action === "ambiguous") {
+      return { action: "fail_closed", reason: byAttempt.reason };
+    }
+
+    // Attempt not found in fetched cycles — claim may still be authoritative.
+    if (claimCycleIndex != null) {
+      return {
+        action: "resolved",
+        billingCycleDueAt: claimBillingCycleDueAt,
+        shopifyCycleIndex: claimCycleIndex,
+        source: "claim_billing_attempt_id",
+      };
+    }
+
+    return {
+      action: "fail_closed",
+      reason: `${byAttempt.reason} Aucun claim cycleIndex de secours.`,
+    };
+  }
+
+  if (claimCycleIndex != null) {
+    return {
+      action: "resolved",
+      billingCycleDueAt: claimBillingCycleDueAt,
+      shopifyCycleIndex: claimCycleIndex,
+      source: "claim_cycle_key",
+    };
+  }
+
+  return {
+    action: "fail_closed",
+    reason:
+      "Impossible d’identifier le cycle tenté (pas de billingAttemptId ni claim canonique). NBD mutable interdite.",
+  };
+};
+
 /**
  * originTime for subscriptionBillingAttemptCreate when billingCycleSelector.index
  * is set. Shopify defaults originTime to now; if now is outside the selected

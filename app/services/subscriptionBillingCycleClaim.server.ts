@@ -540,6 +540,15 @@ export const reconcileBillingCycleClaimOnWebhookSuccess = async ({
       ? await findBillingCycleClaimByIdempotencyKey(idempotencyKey)
       : null) ?? null;
 
+  // Historical recovery successes often keep a rotated recovery idempotency key
+  // that no longer matches Shopify's stored key. Prefer attemptId next.
+  if (!claim && billingAttemptId) {
+    claim = await findBillingCycleClaimByBillingAttemptId({
+      billingAttemptId,
+      selectionId,
+    });
+  }
+
   if (!claim && shopifyCycleIndex != null) {
     claim = await findBillingCycleClaimByShopifyCycle(
       selectionId,
@@ -548,6 +557,13 @@ export const reconcileBillingCycleClaimOnWebhookSuccess = async ({
   }
 
   if (!claim) {
+    console.log("[BILLING] webhook success claim reconcile miss", {
+      billingAttemptId,
+      hasIdempotencyKey: Boolean(idempotencyKey),
+      selectionId,
+      shopifyCycleIndex,
+      shopifyOrderId,
+    });
     return null;
   }
 
