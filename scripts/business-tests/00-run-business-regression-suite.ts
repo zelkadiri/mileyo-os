@@ -144,6 +144,7 @@ const BUSINESS_SUITES = [
   "123-recovery-async-claim-stuck.test.ts",
   "125-portal-nbd-display-timezone.test.ts",
   "126-recovery-cycle-identity-from-attempt.test.ts",
+  "127-recovery-payment-method-gate.test.ts",
 ];
 
 const LEGACY_SUITES = [

@@ -97,6 +97,23 @@ export const resolvePaymentRecoveryNextRetryAt = ({
   return computeNextSubscriptionCycleRetryAt(reference, nextFailureCount);
 };
 
+/** Next poll while waiting for a valid PM — does not consume bank failureCount. */
+export const resolvePaymentMethodWaitNextRetryAt = ({
+  now,
+  referenceFailureCount,
+}: {
+  now: Date;
+  /** Existing bank failureCount (usually 1) — schedules Sun then Mon slots. */
+  referenceFailureCount: number;
+}) => {
+  const retryNumber =
+    referenceFailureCount <= 1 ? 1 : referenceFailureCount === 2 ? 2 : 1;
+  return resolvePaymentRecoveryNextRetryAt({
+    nextFailureCount: retryNumber,
+    reference: now,
+  });
+};
+
 const subscriptionContractPauseMutation = `#graphql
   mutation SubscriptionContractPause($subscriptionContractId: ID!) {
     subscriptionContractPause(subscriptionContractId: $subscriptionContractId) {
@@ -118,6 +135,7 @@ const subscriptionContractPaymentMethodQuery = `#graphql
       id
       customerPaymentMethod {
         id
+        revokedAt
       }
     }
   }
@@ -140,10 +158,58 @@ const customerPaymentMethodSendUpdateEmailMutation = `#graphql
 type PaymentMethodQueryResponse = {
   data?: {
     subscriptionContract?: {
-      customerPaymentMethod?: { id?: string | null } | null;
+      customerPaymentMethod?: {
+        id?: string | null;
+        revokedAt?: string | null;
+      } | null;
     } | null;
   };
   errors?: { message?: string | null }[];
+};
+
+export type RecoveryPaymentMethodAvailability =
+  | { kind: "available"; paymentMethodId: string }
+  | { kind: "missing_or_revoked"; reason: string }
+  | { kind: "temporary_read_error"; reason: string };
+
+/**
+ * Pure classifier — never invents a chargeable PM.
+ * Missing id and revokedAt both block billingAttemptCreate.
+ */
+export const classifyRecoveryPaymentMethodAvailability = ({
+  errors,
+  paymentMethod,
+}: {
+  errors?: { message?: string | null }[] | null;
+  paymentMethod?: { id?: string | null; revokedAt?: string | null } | null;
+}): RecoveryPaymentMethodAvailability => {
+  if (errors?.length) {
+    return {
+      kind: "temporary_read_error",
+      reason:
+        errors
+          .map((error) => error.message)
+          .filter(Boolean)
+          .join(" ") || "Impossible de lire le moyen de paiement.",
+    };
+  }
+
+  const paymentMethodId = paymentMethod?.id?.trim() || null;
+  if (!paymentMethodId) {
+    return {
+      kind: "missing_or_revoked",
+      reason: "Aucun moyen de paiement associé au contrat.",
+    };
+  }
+
+  if (paymentMethod?.revokedAt) {
+    return {
+      kind: "missing_or_revoked",
+      reason: `Moyen de paiement révoqué (${paymentMethod.revokedAt}).`,
+    };
+  }
+
+  return { kind: "available", paymentMethodId };
 };
 
 type PaymentEmailMutationResponse = {
@@ -232,35 +298,49 @@ const pauseSubscriptionContract = async (
   return { ok: true as const };
 };
 
+const inspectContractPaymentMethodForRecovery = async (
+  admin: ShopifyAdminGraphql,
+  subscriptionContractId: string,
+): Promise<RecoveryPaymentMethodAvailability> => {
+  try {
+    const response = await admin.graphql(
+      subscriptionContractPaymentMethodQuery,
+      {
+        variables: {
+          id: toSubscriptionContractGid(subscriptionContractId),
+        },
+      },
+    );
+    const json = (await response.json()) as PaymentMethodQueryResponse;
+    return classifyRecoveryPaymentMethodAvailability({
+      errors: json.errors,
+      paymentMethod: json.data?.subscriptionContract?.customerPaymentMethod,
+    });
+  } catch (error) {
+    return {
+      kind: "temporary_read_error",
+      reason:
+        error instanceof Error
+          ? error.message
+          : "Impossible de lire le moyen de paiement.",
+    };
+  }
+};
+
 const fetchContractPaymentMethodId = async (
   admin: ShopifyAdminGraphql,
   subscriptionContractId: string,
 ) => {
-  const response = await admin.graphql(subscriptionContractPaymentMethodQuery, {
-    variables: {
-      id: toSubscriptionContractGid(subscriptionContractId),
-    },
-  });
-  const json = (await response.json()) as PaymentMethodQueryResponse;
+  const classified = await inspectContractPaymentMethodForRecovery(
+    admin,
+    subscriptionContractId,
+  );
 
-  if (json.errors?.length) {
-    return {
-      error:
-        json.errors
-          .map((error) => error.message)
-          .filter(Boolean)
-          .join(" ") || "Impossible de lire le moyen de paiement.",
-    };
+  if (classified.kind === "available") {
+    return { paymentMethodId: classified.paymentMethodId };
   }
 
-  const paymentMethodId =
-    json.data?.subscriptionContract?.customerPaymentMethod?.id ?? null;
-
-  if (!paymentMethodId) {
-    return { error: "Aucun moyen de paiement associé au contrat." };
-  }
-
-  return { paymentMethodId };
+  return { error: classified.reason };
 };
 
 export type PaymentUpdateEligibility = {
@@ -985,6 +1065,8 @@ export type RecoveryDiagnosticBranch =
   | "recovered"
   | "retry_start"
   | "skipped_inactive"
+  | "skipped_missing_payment_method"
+  | "skipped_payment_method_read_error"
   | "skipped_resume"
   | "stale_restore"
   | "terminal_contract"
@@ -2110,6 +2192,59 @@ export const processDueRecoveryRetries = async (
         continue;
       }
 
+      // Gate BEFORE prepare/rotate/claim mutation — missing/revoked PM must not
+      // rotate idempotency keys, open CLAIMED rows, or consume bank failureCount.
+      // Temporary Shopify read errors are distinct from revoked cards.
+      const paymentMethodAvailability =
+        await inspectContractPaymentMethodForRecovery(
+          admin,
+          billableSelection.subscriptionContractId,
+        );
+
+      if (paymentMethodAvailability.kind !== "available") {
+        let nextWaitAt =
+          paymentMethodAvailability.kind === "temporary_read_error"
+            ? new Date(now.getTime() + 60 * 60 * 1000)
+            : resolvePaymentMethodWaitNextRetryAt({
+                now,
+                referenceFailureCount: Math.max(
+                  1,
+                  workingRecovery.failureCount,
+                ),
+              });
+        if (!nextWaitAt || nextWaitAt.getTime() <= now.getTime()) {
+          nextWaitAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        }
+
+        await db.subscriptionPaymentRecovery.update({
+          data: {
+            lastErrorMessage: paymentMethodAvailability.reason,
+            nextRetryAt: nextWaitAt,
+            status: RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
+            // failureCount intentionally unchanged — no bank attempt.
+          },
+          where: { id: workingRecovery.id },
+        });
+
+        console.log("[paymentRecovery] skipped — payment method not usable", {
+          failureCount: workingRecovery.failureCount,
+          kind: paymentMethodAvailability.kind,
+          nextRetryAt: nextWaitAt.toISOString(),
+          reason: paymentMethodAvailability.reason,
+          recoveryId: workingRecovery.id,
+          selectionId: billableSelection.id,
+        });
+        pushRecoveryDiagnostic(summary, {
+          ...diagnosticBase,
+          branch:
+            paymentMethodAvailability.kind === "temporary_read_error"
+              ? "skipped_payment_method_read_error"
+              : "skipped_missing_payment_method",
+        });
+        summary.skipped += 1;
+        continue;
+      }
+
       const prepared = await prepareCanonicalCycleBilling({
         admin,
         checkoutShopifyOrderId: billableSelection.shopifyOrderId,
@@ -2194,9 +2329,57 @@ export const processDueRecoveryRetries = async (
         continue;
       }
 
+      const shopifyCycleIndex = prepared.shopifyCycleIndex;
+
+      // Re-check before idempotency rotation (avoid CLAIMED orphan if PM gone).
+      const paymentMethodRecheck =
+        await inspectContractPaymentMethodForRecovery(
+          admin,
+          billableSelection.subscriptionContractId,
+        );
+      if (paymentMethodRecheck.kind !== "available") {
+        let nextWaitAt =
+          paymentMethodRecheck.kind === "temporary_read_error"
+            ? new Date(now.getTime() + 60 * 60 * 1000)
+            : resolvePaymentMethodWaitNextRetryAt({
+                now,
+                referenceFailureCount: Math.max(
+                  1,
+                  workingRecovery.failureCount,
+                ),
+              });
+        if (!nextWaitAt || nextWaitAt.getTime() <= now.getTime()) {
+          nextWaitAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        }
+        await db.subscriptionPaymentRecovery.update({
+          data: {
+            lastErrorMessage: paymentMethodRecheck.reason,
+            nextRetryAt: nextWaitAt,
+            status: RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
+          },
+          where: { id: workingRecovery.id },
+        });
+        console.log(
+          "[paymentRecovery] skipped — payment method unusable on recheck",
+          {
+            kind: paymentMethodRecheck.kind,
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+          },
+        );
+        pushRecoveryDiagnostic(summary, {
+          ...diagnosticBase,
+          branch:
+            paymentMethodRecheck.kind === "temporary_read_error"
+              ? "skipped_payment_method_read_error"
+              : "skipped_missing_payment_method",
+        });
+        summary.skipped += 1;
+        continue;
+      }
+
       let retryIdempotencyKey = prepared.claim.idempotencyKey;
       let billingCycleClaimId = prepared.claim.id;
-      const shopifyCycleIndex = prepared.shopifyCycleIndex;
 
       if (prepared.claim.status === "failed") {
         const rotated = await rotateClaimIdempotencyKeyAfterConfirmedFailure({
