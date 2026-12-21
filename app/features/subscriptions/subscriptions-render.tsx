@@ -3,15 +3,13 @@ import { Form, useLoaderData, useSearchParams } from "react-router";
 import { formatSubscriptionObjectiveLabel } from "../../utils/subscriptionObjective";
 import type { loadSubscriptionsPageData } from "./subscriptions-data.server";
 import {
-  DEV_RECOVERY_RETRY_DEFAULT_NOW,
   cancelSubscriptionConfirmMessage,
   formatAdminDateTime,
   formatMealSelectionStatusLabel,
-  formatRecoveryStatusLabel,
   getSelectedMealsFromJson,
-  recoveryRetryConfirmMessage,
   shopifyBillingConfirmMessage,
 } from "./subscriptions-formatters";
+import { RecoveryBoardSection } from "./subscriptions-recovery-board-ui";
 import {
   bannerStyle,
   billingWarningColumnStyle,
@@ -19,7 +17,6 @@ import {
   destructiveButtonStyle,
   listStyle,
   primaryButtonStyle,
-  recoveryDevButtonStyle,
   secondaryButtonStyle,
   statusBadgeStyle,
   terminalCardStyle,
@@ -50,6 +47,23 @@ export default function SubscriptionsPage() {
   const {
     hiddenDuplicateCount = 0,
     paymentRecoveries = [],
+    recoveryBoard = {
+      indicators: {
+        outstandingAmount: 0,
+        outstandingCount: 0,
+        outstandingSubscriberCount: 0,
+        recoveredAmount: 0,
+        recoveredCount: 0,
+      },
+      page: 1,
+      pageCount: 1,
+      pageSize: 20,
+      period: "30",
+      query: "",
+      tab: "open",
+      tabCounts: { finalFailed: 0, open: 0, recovered: 0 },
+      totalInTab: 0,
+    },
     selections = [],
     showRecoveryDevRetry = false,
     showSubscriptionTestActions = false,
@@ -77,111 +91,14 @@ export default function SubscriptionsPage() {
   const attemptId = searchParams.get("attemptId");
   const recoveryRetried = searchParams.get("retried");
   const recoveryProcessed = searchParams.get("processed");
-
   return (
     <s-page heading="Abonnements">
-      <s-section heading="Paiements à régulariser">
-        <s-stack gap="base">
-          {paymentRecoveries.length === 0 ? (
-            <s-text>Aucun paiement en attente de régularisation.</s-text>
-          ) : (
-            paymentRecoveries.map((recovery) => (
-              <s-box
-                key={recovery.id}
-                borderRadius="base"
-                borderWidth="base"
-                padding="base"
-              >
-                <s-stack gap="small">
-                  <s-text>
-                    Client :{" "}
-                    {recovery.customerName
-                      ? `${recovery.customerName} (${recovery.customerEmail ?? "email non renseigné"})`
-                      : (recovery.customerEmail ?? "Non renseigné")}
-                  </s-text>
-                  <s-text>
-                    Première commande :{" "}
-                    {recovery.shopifyOrderName ?? recovery.selectionId}
-                  </s-text>
-                  <s-text>Box actuelle (prochaine commande) : {recovery.boxTitle ?? "Non renseignée"}</s-text>
-                  {recovery.mealsCount ? (
-                    <s-text>Nombre de repas : {recovery.mealsCount}</s-text>
-                  ) : null}
-                  {recovery.boxSubscriptionPrice ? (
-                    <s-text>
-                      Prix abonnement : {recovery.boxSubscriptionPrice} € / semaine
-                    </s-text>
-                  ) : null}
-                  <s-text>
-                    Tentatives échouées : {recovery.failureCount} / 3
-                  </s-text>
-                  <s-text>
-                    Statut : {formatRecoveryStatusLabel(recovery.status)}
-                  </s-text>
-                  {recovery.lastErrorMessage ? (
-                    <s-text>
-                      Dernière erreur
-                      {recovery.lastErrorCode
-                        ? ` (${recovery.lastErrorCode})`
-                        : ""}
-                      : {recovery.lastErrorMessage}
-                    </s-text>
-                  ) : null}
-                  {recovery.nextRetryAt ? (
-                    <s-text>
-                      Prochaine tentative :{" "}
-                      {formatAdminDateTime(recovery.nextRetryAt)}
-                    </s-text>
-                  ) : null}
-                  {showRecoveryDevRetry &&
-                  recovery.status !== "final_failed" ? (
-                    <Form
-                      method="post"
-                      onSubmit={(event) => {
-                        if (!confirm(recoveryRetryConfirmMessage)) {
-                          event.preventDefault();
-                        }
-                      }}
-                    >
-                      <input
-                        name="intent"
-                        type="hidden"
-                        value="triggerRecoveryRetry"
-                      />
-                      <input
-                        name="selectionId"
-                        type="hidden"
-                        value={recovery.selectionId}
-                      />
-                      <s-stack gap="small">
-                        <label>
-                          Horloge simulée ISO (test DEV — retry #1 dimanche
-                          2026-08-22T22:05:00.000Z, retry #2 lundi
-                          2026-08-23T22:05:00.000Z)
-                          <input
-                            defaultValue={DEV_RECOVERY_RETRY_DEFAULT_NOW}
-                            name="simulatedNow"
-                            style={{
-                              display: "block",
-                              font: "inherit",
-                              marginTop: "0.35rem",
-                              padding: "0.4rem 0.5rem",
-                              width: "100%",
-                            }}
-                            type="text"
-                          />
-                        </label>
-                        <button style={recoveryDevButtonStyle} type="submit">
-                          Déclencher retry recovery DEV
-                        </button>
-                      </s-stack>
-                    </Form>
-                  ) : null}
-                </s-stack>
-              </s-box>
-            ))
-          )}
-        </s-stack>
+      <s-section heading="Suivi des paiements">
+        <RecoveryBoardSection
+          recoveries={paymentRecoveries}
+          recoveryBoard={recoveryBoard}
+          showRecoveryDevRetry={showRecoveryDevRetry}
+        />
       </s-section>
       <s-section>
         <s-stack gap="base">

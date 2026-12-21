@@ -2,6 +2,12 @@ import { RECOVERY_STATUS } from "../../constants/subscriptionPaymentRecovery";
 import {
   isTerminalPortalDisplayStatus,
 } from "../../constants/subscriptionStatus";
+import {
+  resolveFinalizedAt,
+  resolveOpenRecoveryStaleLabel,
+  resolveRecoveredAt,
+} from "./subscriptions-recovery-board";
+import { loadRecoveryBoard } from "./subscriptions-recovery-query.server";
 import db from "../../db.server";
 import { authenticate, unauthenticated } from "../../shopify.server";
 import { fetchBuilderBoxOptions } from "../builder/builder-catalog.server";
@@ -40,22 +46,11 @@ export const loadSubscriptionsPageData = async (
     boxOrders.map((order) => [order.shopifyOrderId, order.customerName]),
   );
 
-  const paymentRecoveries = await db.subscriptionPaymentRecovery.findMany({
-    include: { subscriptionMealSelection: true },
-    orderBy: [{ nextRetryAt: "asc" }, { updatedAt: "desc" }],
-    where: {
-      shop,
-      status: {
-        in: [
-          RECOVERY_STATUS.PROCESSING,
-          RECOVERY_STATUS.RETRY_SCHEDULED,
-          RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
-          RECOVERY_STATUS.EMAIL_SEND_FAILED,
-          RECOVERY_STATUS.FINAL_FAILED,
-        ],
-      },
-    },
-  });
+  const recoveryBoard = await loadRecoveryBoard({ request, shop });
+  const paymentRecoveries = recoveryBoard.pageRecoveries;
+  const recoveryClaims = recoveryBoard.claims;
+  const recoveredOrderNameById = recoveryBoard.recoveredOrderNameById;
+  const recoveredOrderAmountById = recoveryBoard.recoveredAmountByOrderId;
 
   const statusCounts: SubscriptionStatusCounts = {
     active: 0,
@@ -166,7 +161,22 @@ export const loadSubscriptionsPageData = async (
           ) ?? canonicalSelection)
         : canonicalSelection;
 
+      const claim = recoveryClaims.find(
+        (entry) =>
+          entry.subscriptionMealSelectionId ===
+            recovery.subscriptionMealSelectionId &&
+          entry.billingCycleKey === recovery.billingCycleKey,
+      );
+      const recoveredOrderName = claim?.shopifyOrderId
+        ? (recoveredOrderNameById.get(claim.shopifyOrderId) ?? null)
+        : null;
+      const recoveredAmount =
+        recovery.status === RECOVERY_STATUS.RECOVERED && claim?.shopifyOrderId
+          ? (recoveredOrderAmountById.get(claim.shopifyOrderId) ?? null)
+          : null;
+
       return {
+        billingCycleKey: recovery.billingCycleKey,
         boxTitle: resolvedSelection?.boxTitle ?? recovery.subscriptionMealSelection.boxTitle,
         boxSubscriptionPrice:
           resolvedSelection?.boxSubscriptionPrice ??
@@ -180,15 +190,53 @@ export const loadSubscriptionsPageData = async (
         id: recovery.id,
         lastErrorCode: recovery.lastErrorCode,
         lastErrorMessage: recovery.lastErrorMessage,
+        lastFailureAt: recovery.lastFailureAt,
         mealsCount:
           resolvedSelection?.mealsCount ??
           recovery.subscriptionMealSelection.mealsCount,
         nextRetryAt: recovery.nextRetryAt,
+        recoveredAmount,
+        recoveredAt:
+          recovery.status === RECOVERY_STATUS.RECOVERED
+            ? resolveRecoveredAt({
+                claimSucceededAt: claim?.succeededAt,
+                paymentRecoveredEmailSentAt: recovery.paymentRecoveredEmailSentAt,
+                updatedAt: recovery.updatedAt,
+              })
+            : null,
+        recoveredOrderName,
         selectionId: recovery.subscriptionMealSelectionId,
+        selectionStatus:
+          resolvedSelection?.status ??
+          recovery.subscriptionMealSelection.status ??
+          null,
         shopifyOrderName: recovery.subscriptionMealSelection.shopifyOrderName,
+        staleLabel: resolveOpenRecoveryStaleLabel({
+          nextRetryAt: recovery.nextRetryAt,
+          status: recovery.status,
+          updatedAt: recovery.updatedAt,
+        }),
+        finalizedAt:
+          recovery.status === RECOVERY_STATUS.FINAL_FAILED
+            ? resolveFinalizedAt({
+                finalPausedAt: recovery.finalPausedAt,
+                lastFailureAt: recovery.lastFailureAt,
+              })
+            : null,
         status: recovery.status,
       };
     }),
+    recoveryBoard: {
+      indicators: recoveryBoard.indicators,
+      page: recoveryBoard.page,
+      pageCount: recoveryBoard.pageCount,
+      pageSize: recoveryBoard.pageSize,
+      period: recoveryBoard.params.period,
+      query: recoveryBoard.params.query,
+      tab: recoveryBoard.params.tab,
+      tabCounts: recoveryBoard.tabCounts,
+      totalInTab: recoveryBoard.totalInTab,
+    },
     selections: selectionDtos,
     showRecoveryDevRetry: isRecoveryDevRetryEnabled(),
     showSubscriptionTestActions: isSubscriptionTestActionsEnabled(),

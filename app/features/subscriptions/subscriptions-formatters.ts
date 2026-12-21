@@ -5,7 +5,14 @@ export {
 export { getSelectedMealsFromJson } from "../../utils/mealSelection";
 
 export const formatAdminDateTime = (value: Date | string) =>
-  new Date(value).toLocaleString("fr-FR");
+  new Intl.DateTimeFormat("fr-FR", {
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    month: "long",
+    timeZone: "Europe/Paris",
+    year: "numeric",
+  }).format(new Date(value));
 
 export const shopifyBillingConfirmMessage =
   "Confirmer le déclenchement d’une prochaine commande Shopify pour cet abonnement ?";

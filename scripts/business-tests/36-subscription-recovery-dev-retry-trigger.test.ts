@@ -53,6 +53,10 @@ const renderSource = readFileSync(
   join(__dirname, "../../app/features/subscriptions/subscriptions-render.tsx"),
   "utf8",
 );
+const cardSource = readFileSync(
+  join(__dirname, "../../app/features/subscriptions/subscriptions-recovery-card.tsx"),
+  "utf8",
+);
 const workerSource = readFileSync(
   join(__dirname, "../../app/services/subscriptionBillingWorker.server.ts"),
   "utf8",
@@ -305,13 +309,13 @@ const runSuite = () => {
     "UI recovery DEV is gated by showRecoveryDevRetry, not billing test actions",
     renderSource.includes("showRecoveryDevRetry") &&
       /showRecoveryDevRetry &&\s*recovery\.status !== "final_failed"/.test(
-        renderSource,
+        cardSource,
       ),
   );
   ctx.assertFalse(
     "recovery DEV form is not gated by showSubscriptionTestActions",
     /showSubscriptionTestActions &&\s*recovery\.status !== "final_failed"/.test(
-      renderSource,
+      cardSource,
     ),
   );
   ctx.assertTrue(
@@ -355,8 +359,8 @@ const runSuite = () => {
   );
   ctx.assertTrue(
     "UI exposes the DEV recovery retry button",
-    renderSource.includes("Déclencher retry recovery DEV") &&
-      renderSource.includes('value="triggerRecoveryRetry"'),
+    cardSource.includes("Déclencher retry recovery DEV") &&
+      cardSource.includes('value="triggerRecoveryRetry"'),
   );
 
   ctx.scenario("G — now non injecté dans scheduleRecoveryAfterFailure");

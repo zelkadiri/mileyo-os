@@ -1,19 +1,53 @@
 import type { SubscriptionObjective } from "../../constants/subscriptionObjective";
 
 export type SubscriptionRecoveryDto = {
+  billingCycleKey: string;
   boxSubscriptionPrice: string | null;
   boxTitle: string | null;
   customerEmail: string | null;
   customerName: string | null;
   failureCount: number;
+  finalizedAt: Date | null;
   id: string;
   lastErrorCode: string | null;
   lastErrorMessage: string | null;
+  lastFailureAt: Date | null;
   mealsCount: number | null;
   nextRetryAt: Date | null;
+  recoveredAmount: string | null;
+  recoveredAt: Date | null;
+  recoveredOrderName: string | null;
   selectionId: string;
+  selectionStatus: string | null;
   shopifyOrderName: string | null;
+  staleLabel: string | null;
   status: string;
+};
+
+export type RecoveryBoardTabCounts = {
+  finalFailed: number;
+  open: number;
+  recovered: number;
+};
+
+export type RecoveryBoardIndicators = {
+  outstandingAmount: number;
+  outstandingCount: number;
+  outstandingSubscriberCount: number;
+  recoveredAmount: number;
+  recoveredCount: number;
+};
+
+export type RecoveryBoardData = {
+  indicators: RecoveryBoardIndicators;
+  page: number;
+  pageCount: number;
+  pageSize: number;
+  period: "7" | "30" | "90" | "all";
+  query: string;
+  tab: "open" | "recovered" | "final_failed";
+  tabCounts: RecoveryBoardTabCounts;
+  totalInTab: number;
 };
 
 export type SubscriptionStatusCounts = {
@@ -52,6 +86,7 @@ export type SubscriptionSelectionDto = {
 export type SubscriptionsPageData = {
   hiddenDuplicateCount: number;
   paymentRecoveries: SubscriptionRecoveryDto[];
+  recoveryBoard: RecoveryBoardData;
   selections: SubscriptionSelectionDto[];
   showRecoveryDevRetry: boolean;
   showSubscriptionTestActions: boolean;

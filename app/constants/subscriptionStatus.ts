@@ -27,7 +27,7 @@ export const formatRecoveryStatusLabel = (status: string) => {
     case RECOVERY_STATUS.EMAIL_SEND_FAILED:
       return "Email de mise à jour en échec";
     case RECOVERY_STATUS.FINAL_FAILED:
-      return "Échec final — abonnement en pause";
+      return "Échec définitif";
     case RECOVERY_STATUS.RECOVERED:
       return "Régularisé";
     default:
