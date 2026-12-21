@@ -27,6 +27,7 @@ type FixtureRow = {
   id: string;
   orderId: string;
   recoveredAmount: number | null;
+  contractId: string;
   recoveredAt: Date | null;
   selectionId: string;
   shop: string;
@@ -91,7 +92,8 @@ const buildShopFixtures = (shop: string, count: number, prefix: string) => {
       finalizedAt:
         status === RECOVERY_STATUS.FINAL_FAILED && !undatedFinal ? at : null,
       id: `rec_${prefix}_${index}`,
-      orderId: `gid://shopify/Order/${prefix}-${index}`,
+      contractId: String((prefix === "a" ? 3_000_000 : 4_000_000) + index),
+      orderId: String((prefix === "a" ? 1_000_000 : 2_000_000) + index),
       recoveredAmount:
         status === RECOVERY_STATUS.RECOVERED ? 70 + (index % 5) : null,
       recoveredAt: status === RECOVERY_STATUS.RECOVERED ? at : null,
@@ -116,13 +118,14 @@ const seedRows = async (db: PrismaClient, rows: FixtureRow[]) => {
   for (const group of chunk(rows, 250)) {
     await db.subscriptionMealSelection.createMany({
       data: group.map((row) => ({
-        boxSubscriptionPrice: String(row.amount),
+        boxSubscriptionPrice: null,
         boxTitle: "Box volume",
         customerEmail: row.customerEmail,
         id: row.selectionId,
         mealsCount: 8,
         shop: row.shop,
         shopifyOrderId: row.orderId,
+        subscriptionContractId: row.contractId,
         shopifyOrderName: `#${row.shop === SHOP_A ? "A" : "B"}-${row.selectionId}`,
         status: "active",
         updatedAt: NOW,
@@ -130,16 +133,34 @@ const seedRows = async (db: PrismaClient, rows: FixtureRow[]) => {
     });
     await db.boxOrder.createMany({
       data: group.map((row) => ({
+        boxTitle: "Box volume",
+        createdAt: daysAgo(row.daysAgo + 10),
         customerEmail: row.customerEmail,
         customerName: row.customerName,
+        financialStatus: "paid",
         id: `ord_${row.selectionId}`,
+        mealsCount: 8,
         rawOrder: {
+          currency: "EUR",
           current_total_price:
-            row.recoveredAmount == null ? null : String(row.recoveredAmount),
+            row.recoveredAmount == null
+              ? String(row.amount)
+              : String(row.recoveredAmount),
           total_price: String(row.amount),
+          transactions: [
+            {
+              amount:
+                row.recoveredAmount == null
+                  ? String(row.amount)
+                  : String(row.recoveredAmount),
+              kind: "sale",
+              status: "success",
+            },
+          ],
         },
         shop: row.shop,
         shopifyOrderId: row.orderId,
+        subscriptionContractId: row.contractId,
         shopifyOrderName: `#${row.shop === SHOP_A ? "A" : "B"}-${row.selectionId}`,
         updatedAt: NOW,
       })),
@@ -173,7 +194,7 @@ const seedRows = async (db: PrismaClient, rows: FixtureRow[]) => {
           id: `claim_${row.id}`,
           idempotencyKey: `idem_${row.id}`,
           shop: row.shop,
-          shopifyOrderId: row.orderId,
+          shopifyOrderId: `gid://shopify/Order/${row.orderId}`,
           source: "cron",
           status: "succeeded",
           subscriptionMealSelectionId: row.selectionId,
@@ -230,7 +251,8 @@ const expectedFor = (
   return {
     finalFailed: finalFailed.length,
     open: open.length,
-    outstandingAmount: open.reduce((sum, row) => sum + row.amount, 0),
+    outstandingAmount: 0,
+    outstandingEstimatedAmount: open.reduce((sum, row) => sum + row.amount, 0),
     outstandingSubscriberCount: new Set(open.map((row) => row.selectionId)).size,
     recovered: recovered.length,
     recoveredAmount: recovered.reduce(
@@ -365,9 +387,14 @@ const runSuite = async () => {
         expectedOpen.outstandingSubscriberCount,
       );
       ctx.assertEqual(
-        `${volume} outstanding amount`,
+        `${volume} outstanding confirmed amount`,
         openPage1.board.indicators.outstandingAmount,
         expectedOpen.outstandingAmount,
+      );
+      ctx.assertEqual(
+        `${volume} outstanding estimated amount`,
+        openPage1.board.indicators.outstandingEstimatedAmount,
+        expectedOpen.outstandingEstimatedAmount,
       );
       ctx.assertEqual(
         `${volume} recovered count 30j`,
@@ -533,7 +560,7 @@ const runSuite = async () => {
 
       ctx.assertEqual(
         `${volume} query count bounded`,
-        openPage1.queries <= 12,
+        openPage1.queries <= 14,
         true,
       );
       ctx.assertEqual(
@@ -568,7 +595,8 @@ const runSuite = async () => {
       await db.subscriptionMealSelection.deleteMany({ where: { shop: SHOP_A } });
       await db.boxOrder.deleteMany({ where: { shop: SHOP_A } });
 
-      const sharedOrderId = "gid://shopify/Order/shared-cross-shop";
+      const sharedOrderId = "9100001";
+      const sharedClaimOrderId = "gid://shopify/Order/9100001";
       await db.subscriptionMealSelection.create({
         data: {
           boxSubscriptionPrice: "42",
@@ -576,6 +604,7 @@ const runSuite = async () => {
           id: "sel_shared_a",
           shop: SHOP_A,
           shopifyOrderId: sharedOrderId,
+          subscriptionContractId: "5100001",
           shopifyOrderName: "#SHARED-A",
         },
       });
@@ -586,6 +615,7 @@ const runSuite = async () => {
           id: "sel_shared_b",
           shop: SHOP_B,
           shopifyOrderId: sharedOrderId,
+          subscriptionContractId: "5100002",
           shopifyOrderName: "#SHARED-B",
         },
       });
@@ -593,9 +623,15 @@ const runSuite = async () => {
         data: {
           customerEmail: "shared-a@example.test",
           customerName: "Shared A",
-          rawOrder: { current_total_price: "42" },
+          financialStatus: "paid",
+          rawOrder: {
+            currency: "EUR",
+            current_total_price: "42",
+            transactions: [{ amount: "42", kind: "sale", status: "success" }],
+          },
           shop: SHOP_A,
           shopifyOrderId: sharedOrderId,
+          subscriptionContractId: "5100001",
           shopifyOrderName: "#SHARED-A",
         },
       });
@@ -603,9 +639,15 @@ const runSuite = async () => {
         data: {
           customerEmail: "shared-b@example.test",
           customerName: "Shared B",
-          rawOrder: { current_total_price: "999" },
+          financialStatus: "paid",
+          rawOrder: {
+            currency: "EUR",
+            current_total_price: "999",
+            transactions: [{ amount: "999", kind: "sale", status: "success" }],
+          },
           shop: SHOP_B,
           shopifyOrderId: sharedOrderId,
+          subscriptionContractId: "5100002",
           shopifyOrderName: "#SHARED-B",
         },
       });
@@ -635,7 +677,7 @@ const runSuite = async () => {
           id: "claim_shared_a",
           idempotencyKey: "idem_shared_a",
           shop: SHOP_A,
-          shopifyOrderId: sharedOrderId,
+          shopifyOrderId: sharedClaimOrderId,
           source: "cron",
           status: "succeeded",
           subscriptionMealSelectionId: "sel_shared_a",
@@ -648,7 +690,7 @@ const runSuite = async () => {
           id: "claim_shared_b",
           idempotencyKey: "idem_shared_b",
           shop: SHOP_B,
-          shopifyOrderId: sharedOrderId,
+          shopifyOrderId: sharedClaimOrderId,
           source: "cron",
           status: "succeeded",
           subscriptionMealSelectionId: "sel_shared_b",
@@ -675,7 +717,7 @@ const runSuite = async () => {
       );
       ctx.assertEqual(
         "shop A order name not shop B",
-        boardA.recoveredOrderNameById.get(sharedOrderId),
+        boardA.recoveredOrderNameById.get(sharedClaimOrderId),
         "#SHARED-A",
       );
       ctx.assertEqual(
@@ -716,9 +758,14 @@ const runSuite = async () => {
         false,
       );
       ctx.assertEqual(
-        "mismatched claim falls back to shop A box price",
+        "mismatched claim does not invent a recovered amount",
         mismatched.indicators.recoveredAmount,
-        42,
+        0,
+      );
+      ctx.assertEqual(
+        "mismatched claim recovered amount stays unknown",
+        mismatched.indicators.recoveredUnknownCount,
+        1,
       );
     }
   } catch (error) {

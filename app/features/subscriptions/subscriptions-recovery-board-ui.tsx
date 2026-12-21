@@ -1,7 +1,10 @@
 import { Form, useSearchParams } from "react-router";
 
 import { RecoveryPaymentCard } from "./subscriptions-recovery-card";
-import { formatAdminAmountEuro } from "./subscriptions-recovery-presentation";
+import {
+  ADMIN_AMOUNT_UNAVAILABLE,
+  formatAdminAmountEuro,
+} from "./subscriptions-recovery-presentation";
 import {
   buttonRowStyle,
   primaryButtonStyle,
@@ -50,10 +53,33 @@ export const RecoveryBoardSection = ({
 }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const statusFilter = searchParams.get("status");
+  const outstandingUnknownCount =
+    recoveryBoard.indicators.outstandingUnknownCount ?? 0;
+  const outstandingEstimatedCount =
+    recoveryBoard.indicators.outstandingEstimatedCount ?? 0;
+  const outstandingEstimatedAmount =
+    recoveryBoard.indicators.outstandingEstimatedAmount ?? 0;
+  const outstandingRecoverableCount =
+    recoveryBoard.indicators.outstandingRecoverableCount ??
+    recoveryBoard.indicators.outstandingCount;
+  const outstandingTerminalOpenCount =
+    recoveryBoard.indicators.outstandingTerminalOpenCount ?? 0;
+  const recoveredUnknownCount =
+    recoveryBoard.indicators.recoveredUnknownCount ?? 0;
   const outstandingAmountLabel =
-    formatAdminAmountEuro(recoveryBoard.indicators.outstandingAmount) ?? "0 €";
+    outstandingRecoverableCount > 0 &&
+    outstandingUnknownCount === outstandingRecoverableCount &&
+    outstandingEstimatedCount === 0 &&
+    (recoveryBoard.indicators.outstandingAmount ?? 0) === 0
+      ? ADMIN_AMOUNT_UNAVAILABLE
+      : (formatAdminAmountEuro(recoveryBoard.indicators.outstandingAmount) ??
+        "0 €");
   const recoveredAmountLabel =
-    formatAdminAmountEuro(recoveryBoard.indicators.recoveredAmount) ?? "0 €";
+    recoveryBoard.indicators.recoveredCount > 0 &&
+    recoveredUnknownCount === recoveryBoard.indicators.recoveredCount
+      ? ADMIN_AMOUNT_UNAVAILABLE
+      : (formatAdminAmountEuro(recoveryBoard.indicators.recoveredAmount) ??
+        "0 €");
   const periodLabel =
     PERIOD_LABELS.find(([value]) => value === recoveryBoard.period)?.[1] ??
     "30 derniers jours";
@@ -72,9 +98,32 @@ export const RecoveryBoardSection = ({
       <div style={recoveryBoardGridStyle}>
         <div style={recoveryBoardStatStyle}>
           <p style={recoveryBoardStatLabelStyle}>
-            Montant en attente de régularisation
+            Montant confirmé à régulariser
           </p>
           <p style={recoveryBoardStatValueStyle}>{outstandingAmountLabel}</p>
+          {outstandingEstimatedCount > 0 ? (
+            <p style={recoveryBoardStatLabelStyle}>
+              {formatAdminAmountEuro(outstandingEstimatedAmount)} estimé
+              {outstandingEstimatedCount > 1
+                ? ` · ${outstandingEstimatedCount} montants estimés`
+                : " · montant estimé, non certain"}
+            </p>
+          ) : null}
+          {outstandingUnknownCount > 0 ? (
+            <p style={recoveryBoardStatLabelStyle}>
+              {outstandingUnknownCount} montant
+              {outstandingUnknownCount > 1 ? "s" : ""} non disponible
+              {outstandingUnknownCount > 1 ? "s" : ""}
+            </p>
+          ) : null}
+          {outstandingTerminalOpenCount > 0 ? (
+            <p style={recoveryBoardStatLabelStyle}>
+              {outstandingTerminalOpenCount} recovery
+              {outstandingTerminalOpenCount > 1 ? "s" : ""} ouverte
+              {outstandingTerminalOpenCount > 1 ? "s" : ""} sur contrat
+              terminal, hors montant récupérable
+            </p>
+          ) : null}
         </div>
         <div style={recoveryBoardStatStyle}>
           <p style={recoveryBoardStatLabelStyle}>Abonnés concernés</p>
@@ -87,6 +136,13 @@ export const RecoveryBoardSection = ({
             Montant récupéré · {periodLabel}
           </p>
           <p style={recoveryBoardStatValueStyle}>{recoveredAmountLabel}</p>
+          {recoveredUnknownCount > 0 ? (
+            <p style={recoveryBoardStatLabelStyle}>
+              {recoveredUnknownCount} montant
+              {recoveredUnknownCount > 1 ? "s" : ""} non disponible
+              {recoveredUnknownCount > 1 ? "s" : ""}
+            </p>
+          ) : null}
         </div>
         <div style={recoveryBoardStatStyle}>
           <p style={recoveryBoardStatLabelStyle}>

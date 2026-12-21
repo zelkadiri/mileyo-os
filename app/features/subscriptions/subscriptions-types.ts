@@ -14,6 +14,9 @@ export type SubscriptionRecoveryDto = {
   lastFailureAt: Date | null;
   mealsCount: number | null;
   nextRetryAt: Date | null;
+  dueAmount: string | null;
+  dueAmountRecoverable: boolean;
+  dueAmountReliability: "confirmed" | "estimated" | "unknown" | null;
   recoveredAmount: string | null;
   recoveredAt: Date | null;
   recoveredOrderName: string | null;
@@ -33,9 +36,18 @@ export type RecoveryBoardTabCounts = {
 export type RecoveryBoardIndicators = {
   outstandingAmount: number;
   outstandingCount: number;
+  outstandingEstimatedAmount: number;
+  outstandingEstimatedCount: number;
+  outstandingRecoverableCount: number;
   outstandingSubscriberCount: number;
+  outstandingUnknownCount: number;
+  outstandingTerminalOpenAmount: number;
+  outstandingTerminalOpenCount: number;
+  outstandingTerminalOpenEstimatedAmount: number;
+  outstandingTerminalOpenUnknownCount: number;
   recoveredAmount: number;
   recoveredCount: number;
+  recoveredUnknownCount: number;
 };
 
 export type RecoveryBoardData = {

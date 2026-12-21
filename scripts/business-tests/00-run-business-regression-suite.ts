@@ -146,6 +146,8 @@ const BUSINESS_SUITES = [
   "126-recovery-cycle-identity-from-attempt.test.ts",
   "127-recovery-payment-method-gate.test.ts",
   "128-admin-recovery-ux.test.ts",
+  "129-admin-recovery-volume.test.ts",
+  "130-admin-financial-accuracy.test.ts",
 ];
 
 const LEGACY_SUITES = [

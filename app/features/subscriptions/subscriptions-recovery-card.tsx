@@ -6,8 +6,10 @@ import {
   recoveryRetryConfirmMessage,
 } from "./subscriptions-formatters";
 import {
+  ADMIN_AMOUNT_UNAVAILABLE,
   formatAdminAmountEuro,
   formatAdminParisDateTime,
+  formatAdminReliabilityAmount,
   parseAdminAmount,
   resolveRecoveryPresentation,
 } from "./subscriptions-recovery-presentation";
@@ -55,10 +57,16 @@ export const RecoveryPaymentCard = ({
   const presentation = resolveRecoveryPresentation(recovery);
   const weeklyPriceLabel = formatAdminAmountEuro(recovery.boxSubscriptionPrice);
   const recoveredAmountLabel = formatAdminAmountEuro(recovery.recoveredAmount);
+  const dueAmountLabel = formatAdminReliabilityAmount({
+    amount: recovery.dueAmount,
+    recoverable: recovery.dueAmountRecoverable,
+    reliability: recovery.dueAmountReliability ?? (recovery.dueAmount ? "estimated" : "unknown"),
+  });
   const headerAmountLabel =
     presentation.kind === "recovered"
-      ? (recoveredAmountLabel ?? weeklyPriceLabel)
-      : weeklyPriceLabel;
+      ? recoveredAmountLabel
+      : dueAmountLabel;
+  const headerAmountDisplay = headerAmountLabel ?? ADMIN_AMOUNT_UNAVAILABLE;
   const nextBankRetryLabel = formatAdminParisDateTime(
     presentation.nextBankRetryEstimatedAt,
   );
@@ -95,11 +103,9 @@ export const RecoveryPaymentCard = ({
                 <p style={recoveryReasonStyle}>{presentation.reasonLabel}</p>
               ) : null}
             </div>
-            {headerAmountLabel ? (
-              <p data-recovery-amount="" style={recoveryAmountStyle}>
-                {headerAmountLabel}
-              </p>
-            ) : null}
+            <p data-recovery-amount="" style={recoveryAmountStyle}>
+              {headerAmountDisplay}
+            </p>
           </div>
           <div style={recoveryMetaRowStyle}>
             <span style={recoveryBadgeStyle(presentation.badgeTone)}>
@@ -195,11 +201,9 @@ export const RecoveryPaymentCard = ({
           ) : null}
           {presentation.kind === "recovered" ? (
             <>
-              {headerAmountLabel ? (
-                <p style={recoveryTextStyle}>
-                  Montant encaissé : {headerAmountLabel}
-                </p>
-              ) : null}
+              <p style={recoveryTextStyle}>
+                Montant encaissé : {headerAmountDisplay}
+              </p>
               {recovery.boxTitle ? (
                 <p style={recoveryTextStyle}>Formule : {recovery.boxTitle}</p>
               ) : null}
@@ -244,6 +248,20 @@ export const RecoveryPaymentCard = ({
           {recovery.selectionStatus === "cancelled" ? (
             <p style={recoveryTextStyle}>
               Abonnement annulé — aucune tentative future.
+            </p>
+          ) : null}
+          {presentation.kind !== "recovered" &&
+          presentation.kind !== "final_failed" &&
+          recovery.dueAmountReliability === "estimated" ? (
+            <p style={recoveryMutedStyle}>
+              Montant estimé à partir du dernier paiement connu. Ce n’est pas un
+              montant financier certain du cycle en échec.
+            </p>
+          ) : null}
+          {recovery.dueAmountRecoverable === false ? (
+            <p style={recoveryMutedStyle}>
+              Recovery ouverte sur contrat terminal. L’anomalie reste visible.
+              Ce montant n’est pas récupérable.
             </p>
           ) : null}
           <details style={recoveryDetailsStyle}>

@@ -2,6 +2,17 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 
 import { RECOVERY_STATUS } from "../../constants/subscriptionPaymentRecovery";
 import db from "../../db.server";
+import { canonicalShopifyOrderId } from "../../utils/shopifyIds.server";
+import {
+  AMOUNT_RELIABILITY,
+  extractCollectedOrderAmount,
+  findLastPaidContractOrder,
+  isOpenRecoveryRecoverable,
+  listPaidContractOrders,
+  resolveOpenRecoveryDueAmount,
+  type AmountReliability,
+} from "./subscriptions-recovery-amount";
+import { fetchShopifyOrderNetPayments } from "./subscriptions-recovery-payments.server";
 import {
   parseRecoveryBoardParams,
   RECOVERY_BOARD_PAGE_SIZE,
@@ -12,15 +23,52 @@ import {
 } from "./subscriptions-recovery-board";
 
 type RecoveryBoardClient = PrismaClient;
-
-const extractRecoveredOrderAmount = (rawOrder: unknown): string | null => {
-  if (!rawOrder || typeof rawOrder !== "object") return null;
-  const order = rawOrder as {
-    current_total_price?: string | null;
-    total_price?: string | null;
-  };
-  return order.current_total_price ?? order.total_price ?? null;
+type RecoveryBoardAdmin = {
+  graphql: (
+    query: string,
+    options?: { variables?: Record<string, unknown> },
+  ) => Promise<Response>;
 };
+
+const resolveRecoveredCollected = ({
+  localRawOrder,
+  matchCount,
+  payments,
+  shopifyOrderId,
+}: {
+  localRawOrder: unknown;
+  matchCount: number;
+  payments?: Map<string, { amount: number | null; reliability: AmountReliability }>;
+  shopifyOrderId: string | null;
+}): { amount: number | null; reliability: AmountReliability } => {
+  const canonical = canonicalShopifyOrderId(shopifyOrderId);
+  if (!canonical || matchCount !== 1) {
+    return {
+      amount: null,
+      reliability: AMOUNT_RELIABILITY.UNKNOWN,
+    };
+  }
+  const shopifyPayment = payments?.get(canonical);
+  if (shopifyPayment?.reliability === AMOUNT_RELIABILITY.CONFIRMED) {
+    return shopifyPayment;
+  }
+  if (payments) {
+    return {
+      amount: null,
+      reliability: AMOUNT_RELIABILITY.UNKNOWN,
+    };
+  }
+  return extractCollectedOrderAmount(localRawOrder);
+};
+
+const canonicalOrderIdSql = (column: Prisma.Sql) => Prisma.sql`
+  CASE
+    WHEN ${column} ~ '^[0-9]+$' THEN ${column}
+    WHEN ${column} ~ '^gid://shopify/Order/[0-9]+$'
+      THEN regexp_replace(${column}, '^gid://shopify/Order/', '')
+    ELSE NULL
+  END
+`;
 
 const escapeLikePattern = (value: string) =>
   value.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
@@ -36,10 +84,14 @@ const recoveryBoardFrom = Prisma.sql`
    AND c."shop" = r."shop"
   LEFT JOIN "BoxOrder" orig_order
     ON orig_order."shop" = r."shop"
-   AND orig_order."shopifyOrderId" = s."shopifyOrderId"
+   AND ${canonicalOrderIdSql(Prisma.sql`orig_order."shopifyOrderId"`)} IS NOT NULL
+   AND ${canonicalOrderIdSql(Prisma.sql`orig_order."shopifyOrderId"`)}
+     = ${canonicalOrderIdSql(Prisma.sql`s."shopifyOrderId"`)}
   LEFT JOIN "BoxOrder" recovered_order
     ON recovered_order."shop" = r."shop"
-   AND recovered_order."shopifyOrderId" = c."shopifyOrderId"
+   AND ${canonicalOrderIdSql(Prisma.sql`c."shopifyOrderId"`)} IS NOT NULL
+   AND ${canonicalOrderIdSql(Prisma.sql`recovered_order."shopifyOrderId"`)}
+     = ${canonicalOrderIdSql(Prisma.sql`c."shopifyOrderId"`)}
 `;
 
 const recoveredAtSql = Prisma.sql`COALESCE(c."succeededAt", r."paymentRecoveredEmailSentAt", r."updatedAt")`;
@@ -194,28 +246,63 @@ const loadClaimsForRecoveries = async (
   });
 };
 
+const loadPaidContractOrders = async (
+  client: RecoveryBoardClient,
+  shop: string,
+) =>
+  client.boxOrder.findMany({
+    select: {
+      boxTitle: true,
+      createdAt: true,
+      financialStatus: true,
+      mealsCount: true,
+      rawOrder: true,
+      shop: true,
+      shopifyOrderId: true,
+      subscriptionContractId: true,
+    },
+    where: {
+      shop,
+      financialStatus: { in: ["paid", "partially_paid", "partially_refunded"] },
+    },
+  });
+
 const loadOpenAmountRows = async ({
   client,
+  paidOrders,
   query,
   shop,
 }: {
   client: RecoveryBoardClient;
+  paidOrders: Awaited<ReturnType<typeof loadPaidContractOrders>>;
   query: string;
   shop: string;
 }): Promise<RecoveryBoardAmountRow[]> => {
   const rows = await client.$queryRaw<
     Array<{
       boxSubscriptionPrice: string | null;
+      boxTitle: string | null;
+      claimOrderId: string | null;
       id: string;
+      lastFailureAt: Date | null;
+      mealsCount: number | null;
       selectionId: string;
+      selectionStatus: string | null;
       status: string;
+      subscriptionContractId: string | null;
     }>
   >(Prisma.sql`
     SELECT DISTINCT ON (r.id)
       r.id,
       r.status,
+      r."lastFailureAt",
       r."subscriptionMealSelectionId" AS "selectionId",
-      s."boxSubscriptionPrice"
+      s."boxSubscriptionPrice",
+      s."boxTitle",
+      s."mealsCount",
+      s.status AS "selectionStatus",
+      s."subscriptionContractId",
+      c."shopifyOrderId" AS "claimOrderId"
     ${recoveryBoardFrom}
     WHERE ${shopScopeSql(shop)}
       AND ${openStatusSql}
@@ -223,21 +310,54 @@ const loadOpenAmountRows = async ({
     ORDER BY r.id
   `);
 
-  return rows.map((row) => ({
-    boxSubscriptionPrice: row.boxSubscriptionPrice,
-    id: row.id,
-    selectionId: row.selectionId,
-    status: row.status,
-  }));
+  const shopPaidOrders = paidOrders.filter((order) => order.shop === shop);
+
+  return rows.map((row) => {
+    const paidHistory = listPaidContractOrders(
+      shopPaidOrders,
+      row.subscriptionContractId,
+      row.lastFailureAt,
+    );
+    const lastPaid = findLastPaidContractOrder(
+      shopPaidOrders,
+      row.subscriptionContractId,
+      row.lastFailureAt,
+    );
+    const cycleCanonical = canonicalShopifyOrderId(row.claimOrderId);
+    const cycleMatches = cycleCanonical
+      ? shopPaidOrders.filter(
+          (order) => canonicalShopifyOrderId(order.shopifyOrderId) === cycleCanonical,
+        )
+      : [];
+    const due = resolveOpenRecoveryDueAmount({
+      currentBoxTitle: row.boxTitle,
+      currentMealsCount: row.mealsCount,
+      cycleOrder: cycleMatches.length === 1 ? cycleMatches[0] : null,
+      lastPaid,
+      paidHistory,
+    });
+    return {
+      boxSubscriptionPrice: row.boxSubscriptionPrice,
+      id: row.id,
+      outstandingAmount: due.amount,
+      outstandingReliability: due.reliability,
+      recoverable: isOpenRecoveryRecoverable(row.selectionStatus),
+      selectionId: row.selectionId,
+      selectionStatus: row.selectionStatus,
+      status: row.status,
+    };
+  });
 };
 
 const loadRecoveredAmountRows = async ({
   client,
+  payments,
   periodStart,
   query,
   shop,
 }: {
   client: RecoveryBoardClient;
+  payments?: Map<string, { amount: number | null; reliability: AmountReliability }>;
   periodStart: Date | null;
   query: string;
   shop: string;
@@ -246,7 +366,9 @@ const loadRecoveredAmountRows = async ({
     Array<{
       boxSubscriptionPrice: string | null;
       id: string;
+      financialStatus: string | null;
       rawOrder: unknown;
+      recoveredMatchCount: number | bigint | null;
       selectionId: string;
       shopifyOrderId: string | null;
       status: string;
@@ -258,7 +380,16 @@ const loadRecoveredAmountRows = async ({
       r."subscriptionMealSelectionId" AS "selectionId",
       s."boxSubscriptionPrice",
       c."shopifyOrderId",
-      recovered_order."rawOrder"
+      recovered_order."financialStatus",
+      recovered_order."rawOrder",
+      (
+        SELECT COUNT(*)::int
+        FROM "BoxOrder" bo
+        WHERE bo."shop" = r."shop"
+          AND ${canonicalOrderIdSql(Prisma.sql`c."shopifyOrderId"`)} IS NOT NULL
+          AND ${canonicalOrderIdSql(Prisma.sql`bo."shopifyOrderId"`)}
+            = ${canonicalOrderIdSql(Prisma.sql`c."shopifyOrderId"`)}
+      ) AS "recoveredMatchCount"
     ${recoveryBoardFrom}
     WHERE ${shopScopeSql(shop)}
       AND r.status = ${RECOVERY_STATUS.RECOVERED}
@@ -267,15 +398,22 @@ const loadRecoveredAmountRows = async ({
     ORDER BY r.id
   `);
 
-  return rows.map((row) => ({
-    boxSubscriptionPrice: row.boxSubscriptionPrice,
-    id: row.id,
-    recoveredAmount: row.shopifyOrderId
-      ? extractRecoveredOrderAmount(row.rawOrder)
-      : null,
-    selectionId: row.selectionId,
-    status: row.status,
-  }));
+  return rows.map((row) => {
+    const collected = resolveRecoveredCollected({
+      localRawOrder: row.rawOrder,
+      matchCount: toCount(row.recoveredMatchCount),
+      payments,
+      shopifyOrderId: row.shopifyOrderId,
+    });
+    return {
+      boxSubscriptionPrice: row.boxSubscriptionPrice,
+      id: row.id,
+      recoveredAmount: collected.amount,
+      recoveredReliability: collected.reliability,
+      selectionId: row.selectionId,
+      status: row.status,
+    };
+  });
 };
 
 const loadFinalFailedAmountRows = async ({
@@ -319,11 +457,13 @@ const loadFinalFailedAmountRows = async ({
 };
 
 export const loadRecoveryBoard = async ({
+  admin,
   client = db,
   now = new Date(),
   request,
   shop,
 }: {
+  admin?: RecoveryBoardAdmin;
   client?: RecoveryBoardClient;
   now?: Date;
   request: Request;
@@ -337,11 +477,51 @@ export const loadRecoveryBoard = async ({
   const recoveredWhere = Prisma.sql`${shopScopeSql(shop)} AND r.status = ${RECOVERY_STATUS.RECOVERED} ${searchSql} ${periodFilterSql(recoveredAtSql, periodStart)}`;
   const finalFailedWhere = Prisma.sql`${shopScopeSql(shop)} AND r.status = ${RECOVERY_STATUS.FINAL_FAILED} ${searchSql} ${periodFilterSql(finalizedAtSql, periodStart)}`;
 
+  const paidOrders = await loadPaidContractOrders(client, shop);
+  const recoveredClaimOrderIds = admin
+    ? (
+        await client.subscriptionPaymentRecovery.findMany({
+          select: {
+            billingCycleKey: true,
+            subscriptionMealSelectionId: true,
+          },
+          where: { shop, status: RECOVERY_STATUS.RECOVERED },
+        }).then(async (recoveries) => {
+          if (recoveries.length === 0) return [];
+          const claims = await client.subscriptionBillingCycleClaim.findMany({
+            select: { shopifyOrderId: true },
+            where: {
+              shop,
+              shopifyOrderId: { not: null },
+              OR: recoveries.map((recovery) => ({
+                billingCycleKey: recovery.billingCycleKey,
+                subscriptionMealSelectionId: recovery.subscriptionMealSelectionId,
+              })),
+            },
+          });
+          return claims
+            .map((claim) => claim.shopifyOrderId)
+            .filter((orderId): orderId is string => Boolean(orderId));
+        })
+      )
+    : [];
+  const shopifyPayments = admin
+    ? await fetchShopifyOrderNetPayments({
+        admin,
+        orderIds: recoveredClaimOrderIds,
+      })
+    : undefined;
   const [openAmountRows, recoveredAmountRows, finalFailedAmountRows] =
     await Promise.all([
-      loadOpenAmountRows({ client, query: params.query, shop }),
+      loadOpenAmountRows({
+        client,
+        paidOrders,
+        query: params.query,
+        shop,
+      }),
       loadRecoveredAmountRows({
         client,
+        payments: shopifyPayments,
         periodStart,
         query: params.query,
         shop,
@@ -382,41 +562,137 @@ export const loadRecoveryBoard = async ({
   });
   const pageRecoveries = await loadRecoveriesByIds(client, shop, page.ids);
 
-  const recoveredPageRows = pageRecoveries.filter(
-    (recovery) => recovery.status === RECOVERY_STATUS.RECOVERED,
-  );
   const recoveredClaims = await loadClaimsForRecoveries(
     client,
     shop,
-    recoveredPageRows,
+    pageRecoveries,
   );
-  const recoveredOrderIds = recoveredClaims
-    .map((claim) => claim.shopifyOrderId)
-    .filter((orderId): orderId is string => Boolean(orderId));
+  const recoveredCanonicalIds = [
+    ...new Set(
+      recoveredClaims
+        .map((claim) => canonicalShopifyOrderId(claim.shopifyOrderId))
+        .filter((orderId): orderId is string => Boolean(orderId)),
+    ),
+  ];
+  const recoveredLookupIds = recoveredCanonicalIds.flatMap((orderId) => [
+    orderId,
+    `gid://shopify/Order/${orderId}`,
+  ]);
   const recoveredOrders =
-    recoveredOrderIds.length === 0
+    recoveredLookupIds.length === 0
       ? []
       : await client.boxOrder.findMany({
-          where: { shop, shopifyOrderId: { in: recoveredOrderIds } },
+          where: { shop, shopifyOrderId: { in: recoveredLookupIds } },
         });
-  const recoveredAmountByOrderId = new Map(
-    recoveredOrders.map((order) => [
-      order.shopifyOrderId,
-      extractRecoveredOrderAmount(order.rawOrder),
-    ]),
-  );
-  const recoveredOrderNameById = new Map(
-    recoveredOrders.map((order) => [order.shopifyOrderId, order.shopifyOrderName]),
-  );
+  const recoveredOrdersByCanonical = new Map<string, typeof recoveredOrders>();
+  for (const order of recoveredOrders) {
+    const canonical = canonicalShopifyOrderId(order.shopifyOrderId);
+    if (!canonical) continue;
+    const list = recoveredOrdersByCanonical.get(canonical) ?? [];
+    list.push(order);
+    recoveredOrdersByCanonical.set(canonical, list);
+  }
+  const recoveredAmountByOrderId = new Map<string, string | null>();
+  const recoveredOrderNameById = new Map<string, string | null>();
+  for (const claim of recoveredClaims) {
+    if (!claim.shopifyOrderId) continue;
+    const canonical = canonicalShopifyOrderId(claim.shopifyOrderId);
+    const matches = canonical
+      ? (recoveredOrdersByCanonical.get(canonical) ?? [])
+      : [];
+    const unique = matches.length === 1 ? matches[0] : null;
+    const amount = unique
+      ? resolveRecoveredCollected({
+          localRawOrder: unique.rawOrder,
+          matchCount: 1,
+          payments: shopifyPayments,
+          shopifyOrderId: claim.shopifyOrderId,
+        }).amount
+      : null;
+    recoveredAmountByOrderId.set(
+      claim.shopifyOrderId,
+      amount == null ? null : String(amount),
+    );
+    recoveredOrderNameById.set(
+      claim.shopifyOrderId,
+      unique?.shopifyOrderName ?? null,
+    );
+  }
+
+  const dueAmountBySelectionId = new Map<
+    string,
+    {
+      amount: number | null;
+      recoverable: boolean;
+      reliability: "confirmed" | "estimated" | "unknown";
+    }
+  >();
+  for (const recovery of pageRecoveries) {
+    if (
+      recovery.status === RECOVERY_STATUS.RECOVERED ||
+      recovery.status === RECOVERY_STATUS.FINAL_FAILED
+    ) {
+      continue;
+    }
+    const paidHistory = listPaidContractOrders(
+      paidOrders,
+      recovery.subscriptionMealSelection.subscriptionContractId,
+      recovery.lastFailureAt,
+    );
+    const lastPaid = findLastPaidContractOrder(
+      paidOrders,
+      recovery.subscriptionMealSelection.subscriptionContractId,
+      recovery.lastFailureAt,
+    );
+    const claim = recoveredClaims.find(
+      (entry) =>
+        entry.subscriptionMealSelectionId ===
+          recovery.subscriptionMealSelectionId &&
+        entry.billingCycleKey === recovery.billingCycleKey,
+    );
+    const cycleCanonical = canonicalShopifyOrderId(claim?.shopifyOrderId);
+    const cycleMatches = cycleCanonical
+      ? paidOrders.filter(
+          (order) =>
+            canonicalShopifyOrderId(order.shopifyOrderId) === cycleCanonical,
+        )
+      : [];
+    const due = resolveOpenRecoveryDueAmount({
+      currentBoxTitle: recovery.subscriptionMealSelection.boxTitle,
+      currentMealsCount: recovery.subscriptionMealSelection.mealsCount,
+      cycleOrder: cycleMatches.length === 1 ? cycleMatches[0] : null,
+      lastPaid,
+      paidHistory,
+    });
+    dueAmountBySelectionId.set(recovery.subscriptionMealSelectionId, {
+      amount: due.amount,
+      recoverable: isOpenRecoveryRecoverable(
+        recovery.subscriptionMealSelection.status,
+      ),
+      reliability: due.reliability,
+    });
+  }
 
   return {
     claims: recoveredClaims,
+    dueAmountBySelectionId,
     indicators: {
       outstandingAmount: indicators.outstandingAmount,
       outstandingCount: indicators.outstandingCount,
+      outstandingEstimatedAmount: indicators.outstandingEstimatedAmount,
+      outstandingEstimatedCount: indicators.outstandingEstimatedCount,
+      outstandingRecoverableCount: indicators.outstandingRecoverableCount,
       outstandingSubscriberCount: indicators.outstandingSubscriberCount,
+      outstandingUnknownCount: indicators.outstandingUnknownCount,
+      outstandingTerminalOpenAmount: indicators.outstandingTerminalOpenAmount,
+      outstandingTerminalOpenCount: indicators.outstandingTerminalOpenCount,
+      outstandingTerminalOpenEstimatedAmount:
+        indicators.outstandingTerminalOpenEstimatedAmount,
+      outstandingTerminalOpenUnknownCount:
+        indicators.outstandingTerminalOpenUnknownCount,
       recoveredAmount: indicators.recoveredAmount,
       recoveredCount: indicators.recoveredCount,
+      recoveredUnknownCount: indicators.recoveredUnknownCount,
     },
     page: page.page,
     pageCount: page.pageCount,

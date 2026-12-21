@@ -14,7 +14,10 @@ import { fetchBuilderBoxOptions } from "../builder/builder-catalog.server";
 import type { BuilderBoxOption } from "../builder/builder-types";
 import { dedupeSubscriptionSelectionsByContract } from "../../services/subscriptionMealSelection.server";
 import { resolveCurrentSubscriptionObjective } from "../../services/subscriptionObjectiveResolution.server";
-import { normalizeShopifyId } from "../../utils/shopifyIds.server";
+import {
+  canonicalShopifyOrderId,
+  normalizeShopifyId,
+} from "../../utils/shopifyIds.server";
 import {
   isRecoveryDevRetryEnabled,
   isSubscriptionTestActionsEnabled,
@@ -34,19 +37,46 @@ export const loadSubscriptionsPageData = async (
     (left, right) => right.updatedAt.getTime() - left.updatedAt.getTime(),
   );
   const hiddenDuplicateCount = allSelections.length - selections.length;
+  const selectionOrderLookupIds = [
+    ...new Set(
+      selections.flatMap((selection) => {
+        const canonical = canonicalShopifyOrderId(selection.shopifyOrderId);
+        return canonical
+          ? [selection.shopifyOrderId, canonical, `gid://shopify/Order/${canonical}`]
+          : [selection.shopifyOrderId];
+      }),
+    ),
+  ];
   const boxOrders = await db.boxOrder.findMany({
     where: {
       shop,
-      shopifyOrderId: {
-        in: selections.map((selection) => selection.shopifyOrderId),
-      },
+      shopifyOrderId: { in: selectionOrderLookupIds },
     },
   });
-  const customerNameByOrderId = new Map(
-    boxOrders.map((order) => [order.shopifyOrderId, order.customerName]),
+  const customerNameByCanonicalOrderId = new Map(
+    boxOrders.flatMap((order) => {
+      const canonical = canonicalShopifyOrderId(order.shopifyOrderId);
+      return canonical ? [[canonical, order.customerName] as const] : [];
+    }),
   );
 
-  const recoveryBoard = await loadRecoveryBoard({ request, shop });
+  let recoveryAdmin: Awaited<
+    ReturnType<typeof unauthenticated.admin>
+  >["admin"] | null = null;
+  try {
+    ({ admin: recoveryAdmin } = await unauthenticated.admin(shop));
+  } catch (error) {
+    console.log("[SUBSCRIPTIONS] recovery payment admin unavailable", {
+      error: error instanceof Error ? error.message : error,
+      shop,
+    });
+  }
+
+  const recoveryBoard = await loadRecoveryBoard({
+    admin: recoveryAdmin ?? undefined,
+    request,
+    shop,
+  });
   const paymentRecoveries = recoveryBoard.pageRecoveries;
   const recoveryClaims = recoveryBoard.claims;
   const recoveredOrderNameById = recoveryBoard.recoveredOrderNameById;
@@ -84,12 +114,12 @@ export const loadSubscriptionsPageData = async (
   }
 
   let catalog: BuilderBoxOption[] = [];
-  let admin: Awaited<ReturnType<typeof unauthenticated.admin>>["admin"] | null =
-    null;
+  const admin = recoveryAdmin;
 
   try {
-    ({ admin } = await unauthenticated.admin(shop));
-    catalog = await fetchBuilderBoxOptions(admin);
+    if (admin) {
+      catalog = await fetchBuilderBoxOptions(admin);
+    }
   } catch (error) {
     console.log("[SUBSCRIPTIONS] objective catalog load failed", {
       error: error instanceof Error ? error.message : error,
@@ -125,7 +155,10 @@ export const loadSubscriptionsPageData = async (
         boxTitle: selection.boxTitle,
         createdAt: selection.createdAt,
         customerEmail: selection.customerEmail,
-        customerName: customerNameByOrderId.get(selection.shopifyOrderId) ?? null,
+        customerName:
+          customerNameByCanonicalOrderId.get(
+            canonicalShopifyOrderId(selection.shopifyOrderId) ?? "",
+          ) ?? null,
         id: selection.id,
         isTerminal: isTerminalPortalDisplayStatus(selection.status),
         lastBillingAttemptAt: selection.lastBillingAttemptAt,
@@ -175,6 +208,13 @@ export const loadSubscriptionsPageData = async (
         recovery.status === RECOVERY_STATUS.RECOVERED && claim?.shopifyOrderId
           ? (recoveredOrderAmountById.get(claim.shopifyOrderId) ?? null)
           : null;
+      const dueAmountResolved = recoveryBoard.dueAmountBySelectionId.get(
+        recovery.subscriptionMealSelectionId,
+      );
+      const dueAmount =
+        dueAmountResolved?.amount == null
+          ? null
+          : String(dueAmountResolved.amount);
 
       return {
         billingCycleKey: recovery.billingCycleKey,
@@ -184,8 +224,10 @@ export const loadSubscriptionsPageData = async (
           recovery.subscriptionMealSelection.boxSubscriptionPrice,
         customerEmail: recovery.subscriptionMealSelection.customerEmail,
         customerName:
-          customerNameByOrderId.get(
-            recovery.subscriptionMealSelection.shopifyOrderId,
+          customerNameByCanonicalOrderId.get(
+            canonicalShopifyOrderId(
+              recovery.subscriptionMealSelection.shopifyOrderId,
+            ) ?? "",
           ) ?? null,
         failureCount: recovery.failureCount,
         id: recovery.id,
@@ -195,6 +237,9 @@ export const loadSubscriptionsPageData = async (
         mealsCount:
           resolvedSelection?.mealsCount ??
           recovery.subscriptionMealSelection.mealsCount,
+        dueAmount,
+        dueAmountRecoverable: dueAmountResolved?.recoverable ?? true,
+        dueAmountReliability: dueAmountResolved?.reliability ?? null,
         nextRetryAt: recovery.nextRetryAt,
         recoveredAmount,
         recoveredAt:

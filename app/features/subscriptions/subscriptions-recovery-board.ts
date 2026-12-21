@@ -1,6 +1,7 @@
 import {
   RECOVERY_STATUS,
 } from "../../constants/subscriptionPaymentRecovery";
+import { isOpenRecoveryRecoverable } from "./subscriptions-recovery-amount";
 import { parseAdminAmount } from "./subscriptions-recovery-presentation";
 
 export const RECOVERY_BOARD_PAGE_SIZE = 20;
@@ -34,8 +35,13 @@ export type RecoveryBoardParams = {
 export type RecoveryBoardAmountRow = {
   boxSubscriptionPrice?: string | number | null;
   id: string;
+  outstandingAmount?: string | number | null;
+  outstandingReliability?: "confirmed" | "estimated" | "unknown" | null;
+  recoverable?: boolean;
   recoveredAmount?: string | number | null;
+  recoveredReliability?: "confirmed" | "estimated" | "unknown" | null;
   selectionId: string;
+  selectionStatus?: string | null;
   status: string;
 };
 
@@ -189,10 +195,20 @@ export const summarizeRecoveryBoardIndicators = (
 ) => {
   const seen = new Set<string>();
   const openSelectionIds = new Set<string>();
+  const recoverableSelectionIds = new Set<string>();
   let outstandingAmount = 0;
   let outstandingCount = 0;
+  let outstandingEstimatedAmount = 0;
+  let outstandingEstimatedCount = 0;
+  let outstandingUnknownCount = 0;
+  let outstandingRecoverableCount = 0;
+  let outstandingTerminalOpenCount = 0;
+  let outstandingTerminalOpenAmount = 0;
+  let outstandingTerminalOpenEstimatedAmount = 0;
+  let outstandingTerminalOpenUnknownCount = 0;
   let recoveredAmount = 0;
   let recoveredCount = 0;
+  let recoveredUnknownCount = 0;
   let finalFailedCount = 0;
 
   for (const row of rows) {
@@ -201,10 +217,13 @@ export const summarizeRecoveryBoardIndicators = (
 
     if (row.status === RECOVERY_STATUS.RECOVERED) {
       recoveredCount += 1;
-      recoveredAmount +=
-        parseAdminAmount(row.recoveredAmount) ??
-        parseAdminAmount(row.boxSubscriptionPrice) ??
-        0;
+      const collected = parseAdminAmount(row.recoveredAmount);
+      const reliability = row.recoveredReliability ?? (collected == null ? "unknown" : "confirmed");
+      if (collected == null || reliability !== "confirmed") {
+        recoveredUnknownCount += 1;
+      } else {
+        recoveredAmount += collected;
+      }
       continue;
     }
 
@@ -216,17 +235,55 @@ export const summarizeRecoveryBoardIndicators = (
     if (!isOpenRecoveryBoardStatus(row.status)) continue;
 
     outstandingCount += 1;
-    outstandingAmount += parseAdminAmount(row.boxSubscriptionPrice) ?? 0;
     openSelectionIds.add(row.selectionId);
+
+    const recoverable =
+      row.recoverable ?? isOpenRecoveryRecoverable(row.selectionStatus);
+    const due = parseAdminAmount(row.outstandingAmount);
+    const reliability =
+      row.outstandingReliability ??
+      (due == null ? "unknown" : "confirmed");
+
+    if (!recoverable) {
+      outstandingTerminalOpenCount += 1;
+      if (due == null || reliability === "unknown") {
+        outstandingTerminalOpenUnknownCount += 1;
+      } else if (reliability === "estimated") {
+        outstandingTerminalOpenEstimatedAmount += due;
+      } else {
+        outstandingTerminalOpenAmount += due;
+      }
+      continue;
+    }
+
+    outstandingRecoverableCount += 1;
+    recoverableSelectionIds.add(row.selectionId);
+    if (due == null || reliability === "unknown") {
+      outstandingUnknownCount += 1;
+    } else if (reliability === "estimated") {
+      outstandingEstimatedAmount += due;
+      outstandingEstimatedCount += 1;
+    } else {
+      outstandingAmount += due;
+    }
   }
 
   return {
     finalFailedCount,
     outstandingAmount,
     outstandingCount,
-    outstandingSubscriberCount: openSelectionIds.size,
+    outstandingEstimatedAmount,
+    outstandingEstimatedCount,
+    outstandingRecoverableCount,
+    outstandingSubscriberCount: recoverableSelectionIds.size,
+    outstandingUnknownCount,
+    outstandingTerminalOpenAmount,
+    outstandingTerminalOpenCount,
+    outstandingTerminalOpenEstimatedAmount,
+    outstandingTerminalOpenUnknownCount,
     recoveredAmount,
     recoveredCount,
+    recoveredUnknownCount,
   };
 };
 

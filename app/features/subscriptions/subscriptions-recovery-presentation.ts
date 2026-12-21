@@ -336,6 +336,8 @@ export const estimateHourlyCronAt = (
   return estimated;
 };
 
+export const ADMIN_AMOUNT_UNAVAILABLE = "Montant non disponible";
+
 export const parseAdminAmount = (
   value: string | number | null | undefined,
 ): number | null => {
@@ -345,25 +347,65 @@ export const parseAdminAmount = (
   return Number.isFinite(amount) ? amount : null;
 };
 
+export const ADMIN_AMOUNT_ESTIMATED_SUFFIX = "estimé";
+export const ADMIN_AMOUNT_NOT_RECOVERABLE = "non récupérable";
+
+export const formatAdminReliabilityAmount = ({
+  amount,
+  recoverable = true,
+  reliability,
+}: {
+  amount: string | number | null | undefined;
+  recoverable?: boolean;
+  reliability?: "confirmed" | "estimated" | "unknown" | null;
+}) => {
+  const formatted = formatAdminAmountEuro(amount);
+  if (!formatted || reliability === "unknown") {
+    return ADMIN_AMOUNT_UNAVAILABLE;
+  }
+  const withReliability =
+    reliability === "estimated"
+      ? `${formatted} ${ADMIN_AMOUNT_ESTIMATED_SUFFIX}`
+      : formatted;
+  return recoverable
+    ? withReliability
+    : `${withReliability} · ${ADMIN_AMOUNT_NOT_RECOVERABLE}`;
+};
+
 export const summarizeOutstandingRecoveries = (
   recoveries: Array<{
     boxSubscriptionPrice?: string | number | null;
+    outstandingAmount?: string | number | null;
+    outstandingReliability?: "confirmed" | "estimated" | "unknown" | null;
+    recoverable?: boolean;
     recoveredAmount?: string | number | null;
+    recoveredReliability?: "confirmed" | "estimated" | "unknown" | null;
+    selectionStatus?: string | null;
     status: string;
   }>,
 ) => {
   let outstandingCount = 0;
   let outstandingAmount = 0;
+  let outstandingEstimatedAmount = 0;
+  let outstandingEstimatedCount = 0;
+  let outstandingUnknownCount = 0;
+  let outstandingTerminalOpenCount = 0;
   let recoveredCount = 0;
   let recoveredAmount = 0;
+  let recoveredUnknownCount = 0;
 
   for (const recovery of recoveries) {
     if (recovery.status === RECOVERY_STATUS.RECOVERED) {
       recoveredCount += 1;
-      recoveredAmount +=
-        parseAdminAmount(recovery.recoveredAmount) ??
-        parseAdminAmount(recovery.boxSubscriptionPrice) ??
-        0;
+      const collected = parseAdminAmount(recovery.recoveredAmount);
+      const reliability =
+        recovery.recoveredReliability ??
+        (collected == null ? "unknown" : "confirmed");
+      if (collected == null || reliability !== "confirmed") {
+        recoveredUnknownCount += 1;
+      } else {
+        recoveredAmount += collected;
+      }
       continue;
     }
 
@@ -372,14 +414,41 @@ export const summarizeOutstandingRecoveries = (
     }
 
     outstandingCount += 1;
-    outstandingAmount += parseAdminAmount(recovery.boxSubscriptionPrice) ?? 0;
+    const recoverable =
+      recovery.recoverable ??
+      !["cancelled", "expired", "failed", "archived_duplicate"].includes(
+        String(recovery.selectionStatus ?? ""),
+      );
+    const due = parseAdminAmount(recovery.outstandingAmount);
+    const reliability =
+      recovery.outstandingReliability ??
+      (due == null ? "unknown" : "confirmed");
+
+    if (!recoverable) {
+      outstandingTerminalOpenCount += 1;
+      continue;
+    }
+
+    if (due == null || reliability === "unknown") {
+      outstandingUnknownCount += 1;
+    } else if (reliability === "estimated") {
+      outstandingEstimatedAmount += due;
+      outstandingEstimatedCount += 1;
+    } else {
+      outstandingAmount += due;
+    }
   }
 
   return {
     outstandingAmount,
     outstandingCount,
+    outstandingEstimatedAmount,
+    outstandingEstimatedCount,
+    outstandingUnknownCount,
+    outstandingTerminalOpenCount,
     recoveredAmount,
     recoveredCount,
+    recoveredUnknownCount,
   };
 };
 

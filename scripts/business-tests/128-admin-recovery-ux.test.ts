@@ -443,16 +443,23 @@ const runSuite = () => {
   ctx.scenario("récupérés hors somme à régulariser");
   {
     const totals = summarizeOutstandingRecoveries([
-      { boxSubscriptionPrice: "120", status: "retry_scheduled" },
+      {
+        boxSubscriptionPrice: "120",
+        outstandingAmount: "120",
+        outstandingReliability: "confirmed",
+        status: "retry_scheduled",
+      },
       { boxSubscriptionPrice: "234", status: "final_failed" },
       {
         boxSubscriptionPrice: "152",
         recoveredAmount: "152",
         status: "recovered",
       },
+      { boxSubscriptionPrice: null, status: "payment_method_update_needed" },
     ]);
-    ctx.assertEqual("outstanding count", totals.outstandingCount, 1);
+    ctx.assertEqual("outstanding count", totals.outstandingCount, 2);
     ctx.assertEqual("outstanding amount", totals.outstandingAmount, 120);
+    ctx.assertEqual("unknown due not converted to 0", totals.outstandingUnknownCount, 1);
     ctx.assertEqual("recovered count", totals.recoveredCount, 1);
     ctx.assertEqual("recovered amount", totals.recoveredAmount, 152);
     ctx.assertEqual(
@@ -509,18 +516,24 @@ const runSuite = () => {
       {
         boxSubscriptionPrice: "120",
         id: "a",
+        outstandingAmount: "120",
+        outstandingReliability: "confirmed",
         selectionId: "s1",
         status: "retry_scheduled",
       },
       {
         boxSubscriptionPrice: "120",
         id: "a",
+        outstandingAmount: "120",
+        outstandingReliability: "confirmed",
         selectionId: "s1",
         status: "retry_scheduled",
       },
       {
         boxSubscriptionPrice: "92",
         id: "b",
+        outstandingAmount: "92",
+        outstandingReliability: "confirmed",
         selectionId: "s1",
         status: "payment_method_update_needed",
       },
@@ -537,11 +550,19 @@ const runSuite = () => {
         selectionId: "s3",
         status: "recovered",
       },
+      {
+        boxSubscriptionPrice: null,
+        id: "e",
+        recoveredAmount: null,
+        selectionId: "s4",
+        status: "recovered",
+      },
     ]);
     ctx.assertEqual("no double count", indicators.outstandingCount, 2);
     ctx.assertEqual("outstanding amount open only", indicators.outstandingAmount, 212);
     ctx.assertEqual("subscribers unique", indicators.outstandingSubscriberCount, 1);
     ctx.assertEqual("recovered amount real", indicators.recoveredAmount, 148.5);
+    ctx.assertEqual("unknown recovered not converted to 0", indicators.recoveredUnknownCount, 1);
     ctx.assertEqual("final failed excluded from outstanding", indicators.finalFailedCount, 1);
 
     const now = new Date("2026-12-19T00:00:00.000Z");
@@ -725,6 +746,41 @@ const runSuite = () => {
     ctx.assertEqual(
       "dedup before pagination",
       querySource.includes("DISTINCT ON (r.id)"),
+      true,
+    );
+    ctx.assertEqual(
+      "canonical order join in SQL",
+      querySource.includes("gid://shopify/Order/[0-9]+"),
+      true,
+    );
+    ctx.assertEqual(
+      "card does not fall back weekly price as due amount",
+      cardSource.includes("dueAmountLabel") &&
+        cardSource.includes("ADMIN_AMOUNT_UNAVAILABLE"),
+      true,
+    );
+    ctx.assertEqual(
+      "board never hides unknown recovered amounts",
+      boardUiSource.includes("montant") &&
+        boardUiSource.includes("non disponible"),
+      true,
+    );
+    ctx.assertEqual(
+      "board distinguishes estimated amounts",
+      boardUiSource.includes("estimé"),
+      true,
+    );
+    ctx.assertEqual(
+      "board keeps terminal open recoveries visible",
+      boardUiSource.includes("contrat") &&
+        boardUiSource.includes("terminal"),
+      true,
+    );
+    ctx.assertEqual(
+      "card never presents estimate as certain due amount",
+      cardSource.includes("dueAmountReliability") &&
+        cardSource.includes("formatAdminReliabilityAmount") &&
+        cardSource.includes("n’est pas récupérable"),
       true,
     );
     ctx.assertEqual(

@@ -42,6 +42,44 @@ export const shopifyIdsMatch = (
   return normalizeShopifyId(storedId) === normalizeShopifyId(incomingId);
 };
 
+/**
+ * Canonical numeric Shopify Order ID for read/join only.
+ * Accepts `123` or `gid://shopify/Order/123`. Rejects any other shape.
+ * Does not rewrite stored historical identifiers.
+ */
+export const canonicalShopifyOrderId = (
+  value: string | null | undefined,
+): string | null => {
+  if (value == null) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return trimmed;
+  const gid = trimmed.match(/^gid:\/\/shopify\/Order\/(\d+)$/);
+  return gid?.[1] ?? null;
+};
+
+export const canonicalShopifyContractId = (
+  value: string | null | undefined,
+): string | null => {
+  if (value == null) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return trimmed;
+  const gid = trimmed.match(/^gid:\/\/shopify\/SubscriptionContract\/(\d+)$/);
+  return gid?.[1] ?? null;
+};
+
+export const shopifyOrderIdsMatch = (
+  left: string | null | undefined,
+  right: string | null | undefined,
+) => {
+  const canonicalLeft = canonicalShopifyOrderId(left);
+  const canonicalRight = canonicalShopifyOrderId(right);
+  return Boolean(
+    canonicalLeft && canonicalRight && canonicalLeft === canonicalRight,
+  );
+};
+
 /** Prisma `where` clause matching either numeric or GID contract storage. */
 export const subscriptionContractIdOrFilter = (contractId: string) => {
   const normalized = normalizeShopifyId(contractId) ?? contractId;
