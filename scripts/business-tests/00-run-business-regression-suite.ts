@@ -148,6 +148,7 @@ const BUSINESS_SUITES = [
   "128-admin-recovery-ux.test.ts",
   "129-admin-recovery-volume.test.ts",
   "130-admin-financial-accuracy.test.ts",
+  "131-recovery-deadlines-phase33.test.ts",
 ];
 
 const LEGACY_SUITES = [

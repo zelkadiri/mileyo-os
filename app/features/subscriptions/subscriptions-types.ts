@@ -6,8 +6,11 @@ export type SubscriptionRecoveryDto = {
   boxTitle: string | null;
   customerEmail: string | null;
   customerName: string | null;
+  deadlinesElapsed: number;
   failureCount: number;
+  finalizationReason: string | null;
   finalizedAt: Date | null;
+  lastDeadlineOutcome: string | null;
   id: string;
   lastErrorCode: string | null;
   lastErrorMessage: string | null;

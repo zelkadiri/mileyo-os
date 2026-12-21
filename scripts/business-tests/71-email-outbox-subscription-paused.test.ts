@@ -201,7 +201,7 @@ const runSuite = async () => {
     );
     ctx.assertTrue(
       "recovery final failure ensureSubscriptionPauseEmailEpisode",
-      scheduleRecoverySource.includes("ensureSubscriptionPauseEmailEpisode"),
+      recoverySource.includes("ensureSubscriptionPauseEmailEpisode"),
     );
     ctx.assertTrue(
       "recovery final failure ensureAndProcess",

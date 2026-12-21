@@ -95,7 +95,7 @@ const recoveryBoardFrom = Prisma.sql`
 `;
 
 const recoveredAtSql = Prisma.sql`COALESCE(c."succeededAt", r."paymentRecoveredEmailSentAt", r."updatedAt")`;
-const finalizedAtSql = Prisma.sql`COALESCE(r."finalPausedAt", r."lastFailureAt")`;
+const finalizedAtSql = Prisma.sql`COALESCE(r."finalizedAt", r."finalPausedAt", r."lastFailureAt")`;
 
 const searchFilterSql = (query: string) => {
   if (!query) return Prisma.empty;

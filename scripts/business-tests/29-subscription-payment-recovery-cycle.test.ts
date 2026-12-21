@@ -69,8 +69,9 @@ const runSuite = () => {
   ctx.scenario("Échec principal samedi — retry dimanche 00:05");
   ctx.given("échec de paiement samedi 22 août 2026 00:05 Europe/Paris");
   const retryAfterSaturday = resolvePaymentRecoveryNextRetryAt({
+    anchorAt: saturdayAugust22,
     nextFailureCount: 1,
-    reference: saturdayAugust22,
+    now: saturdayAugust22,
   });
   ctx.when("on planifie le retry 1");
   ctx.assertEqual(
@@ -87,8 +88,9 @@ const runSuite = () => {
   ctx.scenario("Deuxième échec dimanche — retry lundi 00:05");
   ctx.given("deuxième échec dimanche 23 août 2026 00:05 Europe/Paris");
   const retryAfterSunday = resolvePaymentRecoveryNextRetryAt({
+    anchorAt: saturdayAugust22,
     nextFailureCount: 2,
-    reference: sundayAugust23,
+    now: sundayAugust23,
   });
   ctx.when("on planifie le retry 2");
   ctx.assertEqual(
@@ -105,9 +107,19 @@ const runSuite = () => {
   ctx.scenario("Troisième échec — final_failed sans retry");
   ctx.given("failureCount atteint MAX_RECOVERY_FAILURES");
   const retryAfterThird = resolvePaymentRecoveryNextRetryAt({
+    anchorAt: saturdayAugust22,
     nextFailureCount: 3,
-    reference: mondayAugust24,
+    now: mondayAugust24,
   });
+
+  ctx.scenario("Sans ancre — fail-closed, aucun report semaine suivante");
+  ctx.assertNull(
+    "missing anchor yields no nextRetryAt",
+    resolvePaymentRecoveryNextRetryAt({
+      nextFailureCount: 1,
+      now: saturdayAugust22,
+    }),
+  );
   ctx.assertNull("third failure has no nextRetryAt", retryAfterThird);
   ctx.assertEqual(
     "third failure uses final_failed status",

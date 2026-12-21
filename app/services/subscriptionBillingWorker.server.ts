@@ -8,6 +8,7 @@ import {
   reconcilePendingContractForSelection,
 } from "./subscriptionMealSelection.server";
 import {
+  applyInitialBillingPaymentMethodGate,
   handleAutomaticBillingFailure,
   isSelectionOwnedByRecoveryRetry,
   processDueRecoveryRetries,
@@ -2860,6 +2861,22 @@ export const processDueSubscriptionBillings = async (
     const dueBillingDate = currentSelection.nextBillingDate!;
     const contractId = currentSelection.subscriptionContractId!;
 
+    const paymentMethodGate = await applyInitialBillingPaymentMethodGate({
+      admin,
+      selection: currentSelection,
+    });
+    if (paymentMethodGate.action !== "proceed") {
+      console.log("[BILLING] initial cycle skipped — payment method gate", {
+        action: paymentMethodGate.action,
+        reason: paymentMethodGate.reason,
+        selectionId: currentSelection.id,
+        source: "cron",
+      });
+      summary.skipped += 1;
+      summary.skipReasons.payment_recovery += 1;
+      continue;
+    }
+
     const prepared = await prepareCanonicalCycleBilling({
       admin,
       checkoutShopifyOrderId: currentSelection.shopifyOrderId,
@@ -3056,7 +3073,17 @@ export const processDueSubscriptionBillings = async (
       subscriptionContractId: contractId,
     });
 
-    if (billingResult.status === "failure" || billingResult.status === "unknown") {
+    if (billingResult.status === "unknown") {
+      await handleAutomaticBillingFailure({
+        admin,
+        billingResult,
+        selection: currentSelection,
+      });
+      summary.skipped += 1;
+      continue;
+    }
+
+    if (billingResult.status === "failure") {
       summary.errors += 1;
 
       await handleAutomaticBillingFailure({

@@ -25,6 +25,7 @@ export const SubscriptionPausedEmail = ({
 }: SubscriptionPausedEmailProps) => {
   const greeting = formatEmailGreeting(customerName);
   const isVoluntary = pauseCause === "user_voluntary";
+  const isPaymentMethodUnavailable = pauseCause === "payment_method_unavailable";
 
   if (isVoluntary) {
     return (
@@ -59,8 +60,9 @@ export const SubscriptionPausedEmail = ({
     >
       <MileyoEmailText>{greeting}</MileyoEmailText>
       <MileyoEmailText>
-        Nous n&apos;avons pas pu finaliser le paiement de votre abonnement après
-        plusieurs tentatives.
+        {isPaymentMethodUnavailable
+          ? "Nous n'avons pas pu prélever votre abonnement, faute de moyen de paiement valide à la dernière échéance."
+          : "Nous n'avons pas pu finaliser le paiement de votre abonnement après plusieurs tentatives."}
       </MileyoEmailText>
       <MileyoEmailText>
         Pour reprendre vos prochaines livraisons, mettez à jour votre moyen de

@@ -17,6 +17,7 @@ import {
 import {
   closeRecoveryOnSuccessfulOrder,
   getPortalRecoveryForSelection,
+  inspectContractPaymentMethodForRecovery,
   resolvePaymentUpdateEligibility,
   sendPaymentUpdateEmailForSelection,
 } from "../../services/subscriptionPaymentRecovery.server";
@@ -99,6 +100,7 @@ import {
   formatFrenchDate,
 } from "./portal-formatters";
 import {
+  attachPortalResumeRecoveryContext,
   completePortalScheduledResume,
   resolvePortalResumeMode,
 } from "./portal-resume.server";
@@ -726,10 +728,14 @@ const handleResumeSubscriptionAction = async ({
     where: { id: selection.id },
   });
 
-  const resumeMode = await resolvePortalResumeMode({
+    const resumeRecovery = await attachPortalResumeRecoveryContext({
+      recovery: recoveryRecord,
+      selection: { id: selection.id, shop },
+    });
+    const resumeMode = await resolvePortalResumeMode({
     admin,
     localNextBillingDate: selection.nextBillingDate,
-    recovery: recoveryRecord,
+    recovery: resumeRecovery,
     selection,
   });
 
@@ -889,10 +895,14 @@ const handleResumeSubscriptionAndPayAction = async ({
       where: { id: selection.id },
     });
 
+    const resumeRecovery = await attachPortalResumeRecoveryContext({
+      recovery: recoveryRecord,
+      selection: { id: selection.id, shop },
+    });
     const resumeMode = await resolvePortalResumeMode({
       admin,
       localNextBillingDate: selection.nextBillingDate,
-      recovery: recoveryRecord,
+      recovery: resumeRecovery,
       selection,
     });
 
@@ -1214,6 +1224,18 @@ const handleResumeSubscriptionAndPayAction = async ({
         selectionId: selection.id,
         shopifyCycleIndex: prepared.shopifyCycleIndex,
       });
+
+      const paymentMethod = await inspectContractPaymentMethodForRecovery(
+        admin,
+        selection.subscriptionContractId,
+      );
+      if (paymentMethod.kind !== "available") {
+        return renderMessage(
+          paymentMethod.kind === "temporary_read_error"
+            ? "Impossible de vérifier le moyen de paiement. Aucun prélèvement n’a été lancé."
+            : "Aucun moyen de paiement valide. Mettez à jour votre carte avant de reprendre.",
+        );
+      }
 
       const billingResult = await triggerSubscriptionBillingAttempt({
         admin,

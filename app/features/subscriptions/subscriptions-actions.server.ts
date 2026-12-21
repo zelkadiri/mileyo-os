@@ -21,7 +21,11 @@ import {
   BILLING_CYCLE_CLAIM_SOURCE,
   prepareCanonicalCycleBilling,
 } from "../../services/subscriptionBillingGate.server";
-import { processDueRecoveryRetries } from "../../services/subscriptionPaymentRecovery.server";
+import {
+  applyInitialBillingPaymentMethodGate,
+  closeOpenRecoveriesForCancelledSelection,
+  processDueRecoveryRetries,
+} from "../../services/subscriptionPaymentRecovery.server";
 import { getSelectedMealsFromJson } from "../../utils/mealSelection";
 
 import {
@@ -201,6 +205,18 @@ export const handleSubscriptionsAction = async (request: Request) => {
     }
 
     try {
+      const paymentMethodGate = await applyInitialBillingPaymentMethodGate({
+        admin,
+        selection: billableSelection,
+      });
+      if (paymentMethodGate.action !== "proceed") {
+        return redirectWithBillingError(
+          paymentMethodGate.action === "missing_payment_method"
+            ? "Aucun moyen de paiement valide. Aucune tentative bancaire n’a été créée."
+            : "Impossible de vérifier le moyen de paiement. Aucune tentative bancaire n’a été créée.",
+        );
+      }
+
       const prepared = await prepareCanonicalCycleBilling({
         admin,
         checkoutShopifyOrderId: billableSelection.shopifyOrderId,
@@ -402,6 +418,10 @@ export const handleSubscriptionsAction = async (request: Request) => {
         id: cancellableSelection.id,
         shop,
       },
+    });
+
+    await closeOpenRecoveriesForCancelledSelection({
+      selectionId: cancellableSelection.id,
     });
 
     return redirect("/app/subscriptions?cancelSuccess=1");

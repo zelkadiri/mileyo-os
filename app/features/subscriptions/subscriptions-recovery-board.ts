@@ -107,12 +107,14 @@ export const resolveRecoveredAt = ({
  * undated: shown in full history, excluded from 7/30/90 filters.
  */
 export const resolveFinalizedAt = ({
+  finalizedAt,
   finalPausedAt,
   lastFailureAt,
 }: {
+  finalizedAt?: Date | string | null;
   finalPausedAt?: Date | string | null;
   lastFailureAt?: Date | string | null;
-}) => toDate(finalPausedAt) ?? toDate(lastFailureAt);
+}) => toDate(finalizedAt) ?? toDate(finalPausedAt) ?? toDate(lastFailureAt);
 
 export const isRecoveryInPeriod = (
   value: Date | string | null | undefined,

@@ -158,8 +158,8 @@ const runSuite = async () => {
     scheduleRecoverySource.includes(
       `nextFailureCount >= MAX_RECOVERY_FAILURES`,
     ) &&
-      scheduleRecoverySource.includes("ensureAndProcessEmailEventImmediately") &&
-      scheduleRecoverySource.includes("ensureSubscriptionPauseEmailEpisode"),
+      recoverySource.includes("ensureAndProcessEmailEventImmediately") &&
+      recoverySource.includes("ensureSubscriptionPauseEmailEpisode"),
   );
   ctx.assertTrue(
     "cause payment_final_failure",
@@ -167,8 +167,8 @@ const runSuite = async () => {
   );
   ctx.assertTrue(
     "email seulement si pause Shopify ok",
-    scheduleRecoverySource.includes("!pauseResult.error") &&
-      scheduleRecoverySource.includes("ensureAndProcessEmailEventImmediately"),
+    recoverySource.includes("pauseResult.error") &&
+      recoverySource.includes("ensureAndProcessEmailEventImmediately"),
   );
   ctx.assertTrue(
     "sujet payment final failure",

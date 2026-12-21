@@ -11,7 +11,10 @@ export type RecoveryPresentationKind =
   | "other";
 
 export type RecoveryPresentationInput = {
+  deadlinesElapsed?: number | null;
   failureCount: number;
+  finalizationReason?: string | null;
+  lastDeadlineOutcome?: string | null;
   lastErrorCode?: string | null;
   lastErrorMessage?: string | null;
   lastFailureAt?: Date | string | null;
@@ -27,7 +30,9 @@ export type RecoveryPresentation = {
   attemptsLabel: string;
   badgeLabel: string;
   badgeTone: "warning" | "success" | "danger" | "neutral";
+  deadlineSummary: string | null;
   filledAttempts: number;
+  finalizationReasonLabel: string | null;
   kind: RecoveryPresentationKind;
   nextBankRetryAt: Date | null;
   nextBankRetryEstimatedAt: Date | null;
@@ -94,6 +99,57 @@ export const classifyPaymentMethodIssue = (
   return "unknown";
 };
 
+export const resolveFinalizationReasonLabel = ({
+  failureCount,
+  finalizationReason,
+  selectionStatus,
+}: {
+  failureCount: number;
+  finalizationReason?: string | null;
+  selectionStatus?: string | null;
+}) => {
+  if (finalizationReason === "bank_failures_exhausted") {
+    return "Échecs bancaires épuisés";
+  }
+  if (finalizationReason === "last_deadline_unpaid") {
+    return "Dernière échéance impayée";
+  }
+  if (finalizationReason === "contract_cancelled") {
+    return "Contrat annulé";
+  }
+  if (finalizationReason === "schedule_only_resume") {
+    return "Reprise planifiée sans prélèvement du cycle";
+  }
+  if (selectionStatus === "cancelled") {
+    return "Contrat annulé";
+  }
+  if (failureCount >= 3) {
+    return "Échecs bancaires épuisés";
+  }
+  return "Motif historique non disponible";
+};
+
+export const buildRecoveryDeadlineSummary = ({
+  deadlinesElapsed,
+  failureCount,
+  lastDeadlineOutcome,
+}: {
+  deadlinesElapsed?: number | null;
+  failureCount: number;
+  lastDeadlineOutcome?: string | null;
+}) => {
+  if (deadlinesElapsed == null || deadlinesElapsed <= 0) {
+    return null;
+  }
+  const bankFailures = Math.max(0, Number(failureCount) || 0);
+  const missingPmDeadlines = Math.max(0, deadlinesElapsed - bankFailures);
+  const missingLabel =
+    lastDeadlineOutcome === "missing_payment_method" || missingPmDeadlines > 0
+      ? `, ${missingPmDeadlines} échéance${missingPmDeadlines > 1 ? "s" : ""} sans PM`
+      : "";
+  return `${deadlinesElapsed}/3 échéances terminées, ${bankFailures} prélèvement${bankFailures > 1 ? "s" : ""} refusé${bankFailures > 1 ? "s" : ""}${missingLabel}`;
+};
+
 const selectionStatusLabel = (status?: string | null) => {
   switch (status) {
     case "active":
@@ -127,11 +183,26 @@ export const resolveRecoveryPresentation = (
     input.lastErrorMessage,
     input.lastErrorCode,
   );
+  const deadlineSummary = buildRecoveryDeadlineSummary({
+    deadlinesElapsed: input.deadlinesElapsed,
+    failureCount: filledAttempts,
+    lastDeadlineOutcome: input.lastDeadlineOutcome,
+  });
+  const finalizationReasonLabel =
+    input.status === RECOVERY_STATUS.FINAL_FAILED
+      ? resolveFinalizationReasonLabel({
+          failureCount: filledAttempts,
+          finalizationReason: input.finalizationReason,
+          selectionStatus: input.selectionStatus,
+        })
+      : null;
 
   if (input.status === RECOVERY_STATUS.RECOVERED) {
     return {
       amountHint: "collected",
       attemptsLabel,
+      deadlineSummary,
+      finalizationReasonLabel,
       badgeLabel: "Paiement récupéré",
       badgeTone: "success",
       filledAttempts,
@@ -155,6 +226,8 @@ export const resolveRecoveryPresentation = (
     return {
       amountHint: "due",
       attemptsLabel,
+      deadlineSummary,
+      finalizationReasonLabel,
       badgeLabel: "Échec définitif",
       badgeTone: "danger",
       filledAttempts,
@@ -178,6 +251,8 @@ export const resolveRecoveryPresentation = (
     return {
       amountHint: "due",
       attemptsLabel,
+      deadlineSummary,
+      finalizationReasonLabel,
       badgeLabel: "Tentative en cours",
       badgeTone: "warning",
       filledAttempts,
@@ -202,6 +277,8 @@ export const resolveRecoveryPresentation = (
       return {
         amountHint: "due",
         attemptsLabel,
+      deadlineSummary,
+      finalizationReasonLabel,
         badgeLabel: "Vérification à renouveler",
         badgeTone: "warning",
         filledAttempts,
@@ -226,6 +303,8 @@ export const resolveRecoveryPresentation = (
     return {
       amountHint: "due",
       attemptsLabel,
+      deadlineSummary,
+      finalizationReasonLabel,
       badgeLabel: confirmedUnavailable
         ? "En attente d'une carte valide"
         : "Mise à jour du paiement requise",
@@ -258,6 +337,8 @@ export const resolveRecoveryPresentation = (
     return {
       amountHint: "due",
       attemptsLabel,
+      deadlineSummary,
+      finalizationReasonLabel,
       badgeLabel: "Email de mise à jour en échec",
       badgeTone: "warning",
       filledAttempts,
@@ -281,6 +362,8 @@ export const resolveRecoveryPresentation = (
     return {
       amountHint: "due",
       attemptsLabel,
+      deadlineSummary,
+      finalizationReasonLabel,
       badgeLabel: "Retry programmé",
       badgeTone: "warning",
       filledAttempts,
@@ -303,6 +386,8 @@ export const resolveRecoveryPresentation = (
   return {
     amountHint: "due",
     attemptsLabel,
+    deadlineSummary,
+    finalizationReasonLabel,
     badgeLabel: input.status,
     badgeTone: "neutral",
     filledAttempts,

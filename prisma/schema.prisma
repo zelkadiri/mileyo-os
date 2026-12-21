@@ -254,6 +254,16 @@ model SubscriptionPaymentRecovery {
   paymentFailedEmailSentAt    DateTime?
   paymentRecoveredEmailSentAt DateTime?
   finalPausedAt               DateTime?
+  /// Terminal motive: bank_failures_exhausted | last_deadline_unpaid | contract_cancelled | schedule_only_resume
+  finalizationReason          String?
+  /// Reliable finalization instant, distinct from updatedAt.
+  finalizedAt                 DateTime?
+  /// Immutable Saturday 00:05 Europe/Paris of the unpaid cycle.
+  recoveryAnchorAt            DateTime?
+  /// Deadlines elapsed for this cycle (0..3), independent from failureCount.
+  deadlinesElapsed            Int      @default(0)
+  /// Last deadline outcome: bank_failed | missing_payment_method | paid | technical_hold | cancelled
+  lastDeadlineOutcome         String?
   createdAt                   DateTime @default(now())
   updatedAt                   DateTime @updatedAt
 

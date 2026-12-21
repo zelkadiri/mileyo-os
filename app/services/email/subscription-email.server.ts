@@ -36,6 +36,7 @@ export const SUBSCRIPTION_PORTAL_PATH = MILEYO_PORTAL_PATH;
 export const SUBSCRIPTION_PAUSE_CAUSES_V1 = [
   "user_voluntary",
   "payment_final_failure",
+  "payment_method_unavailable",
 ] as const satisfies readonly SubscriptionPauseCause[];
 
 export type SubscriptionEmailSelectionSource = PaymentEmailSelectionSource & {
@@ -350,6 +351,7 @@ export const trySendSubscriptionCreatedEmail = async ({
 const SUBSCRIPTION_PAUSED_EMAIL_SUBJECTS: Record<SubscriptionPauseCause, string> =
   {
     payment_final_failure: "Votre abonnement a été suspendu",
+    payment_method_unavailable: "Votre abonnement a été suspendu",
     user_voluntary: "Votre abonnement est en pause",
   };
 

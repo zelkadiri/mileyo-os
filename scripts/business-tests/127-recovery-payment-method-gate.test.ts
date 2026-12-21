@@ -100,8 +100,10 @@ const runSuite = () => {
 
   ctx.scenario("Wait nextRetryAt sans consommer failureCount bancaire");
   {
+    const saturdayAnchor = new Date("2026-12-11T23:05:00.000Z");
     const sundayRef = new Date("2026-12-12T23:05:00.000Z");
     const next = resolvePaymentMethodWaitNextRetryAt({
+      anchorAt: saturdayAnchor,
       now: sundayRef,
       referenceFailureCount: 1,
     });

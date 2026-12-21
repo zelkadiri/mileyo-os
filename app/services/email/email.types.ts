@@ -22,7 +22,8 @@ export type EmailTemplateName =
 /** V1 pause causes for SubscriptionPausedEmail. */
 export type SubscriptionPauseCause =
   | "user_voluntary"
-  | "payment_final_failure";
+  | "payment_final_failure"
+  | "payment_method_unavailable";
 
 /** Display data for SubscriptionCreatedEmail (no business logic). */
 export type SubscriptionCreatedEmailData = {

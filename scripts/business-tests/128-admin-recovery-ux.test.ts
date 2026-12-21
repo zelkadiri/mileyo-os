@@ -736,7 +736,7 @@ const runSuite = () => {
     ctx.assertEqual(
       "finalized SQL date ignores updatedAt",
       querySource.includes(
-        'COALESCE(r."finalPausedAt", r."lastFailureAt")',
+        'COALESCE(r."finalizedAt", r."finalPausedAt", r."lastFailureAt")',
       ) &&
         !querySource.includes(
           'COALESCE(r."finalPausedAt", r."lastFailureAt", r."updatedAt")',

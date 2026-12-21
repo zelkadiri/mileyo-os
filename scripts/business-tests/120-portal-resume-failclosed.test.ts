@@ -128,6 +128,10 @@ const runSuite = async () => {
         resetPausedEmail: async () => {
           calls.push("resetEmail");
         },
+        finalizeRecovery: async () => {
+          calls.push("finalizeRecovery");
+          return { closed: 1, reason: "finalized" as const };
+        },
         now: () => now,
       },
       resumeSchedule,
@@ -135,7 +139,11 @@ const runSuite = async () => {
       subscriptionContractId: "26577011016",
     });
     ctx.assertEqual("T1 ok", result.ok, true);
-    ctx.assertEqual("T1 call order", calls.join(">"), "activate>align>markActive>resetEmail");
+    ctx.assertEqual(
+      "T1 call order",
+      calls.join(">"),
+      "activate>align>markActive>resetEmail>finalizeRecovery",
+    );
     ctx.assertFalse("T1 no pause", calls.includes("pause"));
   }
 
@@ -192,6 +200,7 @@ const runSuite = async () => {
         resetPausedEmail: async () => {
           calls.push("resetEmail");
         },
+        finalizeRecovery: async () => ({ closed: 0, reason: "none" as const }),
         now: () => now,
       },
       resumeSchedule,
@@ -234,6 +243,7 @@ const runSuite = async () => {
         resetPausedEmail: async () => {
           calls.push("resetEmail");
         },
+        finalizeRecovery: async () => ({ closed: 0, reason: "none" as const }),
         now: () => now,
       },
       resumeSchedule,
@@ -269,6 +279,7 @@ const runSuite = async () => {
         },
         ensureSelectionPaused: async () => undefined,
         resetPausedEmail: async () => undefined,
+        finalizeRecovery: async () => ({ closed: 0, reason: "none" as const }),
         now: () => now,
       },
       resumeSchedule,
@@ -302,6 +313,7 @@ const runSuite = async () => {
         },
         ensureSelectionPaused: async () => undefined,
         resetPausedEmail: async () => undefined,
+        finalizeRecovery: async () => ({ closed: 0, reason: "none" as const }),
         now: () => now,
       },
       resumeSchedule,
@@ -324,6 +336,7 @@ const runSuite = async () => {
         },
         ensureSelectionPaused: async () => undefined,
         resetPausedEmail: async () => undefined,
+        finalizeRecovery: async () => ({ closed: 0, reason: "none" as const }),
         now: () => now,
       },
       resumeSchedule,
@@ -372,6 +385,7 @@ const runSuite = async () => {
         resetPausedEmail: async () => {
           calls.push("resetEmail");
         },
+        finalizeRecovery: async () => ({ closed: 0, reason: "none" as const }),
         now: () => now,
       },
       resumeSchedule,
@@ -431,6 +445,7 @@ const runSuite = async () => {
         markSelectionActive: async () => undefined,
         ensureSelectionPaused: async () => undefined,
         resetPausedEmail: async () => undefined,
+        finalizeRecovery: async () => ({ closed: 0, reason: "none" as const }),
         now: () => now,
       },
       resumeSchedule,
@@ -457,15 +472,31 @@ const runSuite = async () => {
     "T9 final_failed is overdue recovery",
     isPortalRecoveryOverdue({ failureCount: 3, status: "final_failed" }),
   );
+  const mondayFeasible = new Date("2026-11-09T09:00:00.000Z");
+  const saturdayAnchor = new Date("2026-11-06T23:05:00.000Z");
   const ui = derivePortalResumeUi({
     localNextBillingDate: pastAligned,
-    now,
-    recovery: { failureCount: 3, status: "final_failed" },
+    now: mondayFeasible,
+    recovery: {
+      claimBillingCycleDueAt: saturdayAnchor,
+      failureCount: 3,
+      recoveryAnchorAt: saturdayAnchor,
+      status: "final_failed",
+    },
   });
   ctx.assertTrue("T9 pay_now UI", ui.resumeRequiresPayment);
+  const uiWithoutAnchor = derivePortalResumeUi({
+    localNextBillingDate: pastAligned,
+    now: mondayFeasible,
+    recovery: { failureCount: 3, status: "final_failed" },
+  });
   ctx.assertFalse(
-    "T9 schedule_only path does not clear recovery tables",
-    source.includes("subscriptionPaymentRecovery"),
+    "T9 no automatic pay_now without a reliable anchor",
+    uiWithoutAnchor.resumeRequiresPayment,
+  );
+  ctx.assertTrue(
+    "T9 schedule_only finalizes the old recovery",
+    source.includes("finalizeRecoveryAfterScheduledResume"),
   );
 
   ctx.scenario("T10. Remises Shopify préservées");

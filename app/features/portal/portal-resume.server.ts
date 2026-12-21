@@ -1,5 +1,7 @@
 import prisma from "../../db.server";
+import { RECOVERY_FINALIZATION_REASON, RECOVERY_STATUS } from "../../constants/subscriptionPaymentRecovery";
 import { resetSubscriptionPausedEmailSentAt } from "../../services/email/email.server";
+import { finalizeRecoveryAfterScheduledResume } from "../../services/subscriptionPaymentRecovery.server";
 import {
   activateSubscriptionContractWithVerification,
   fetchSubscriptionContractNextBillingDate,
@@ -10,6 +12,10 @@ import {
   resolveResumeDeliverySchedule,
 } from "../../services/deliverySchedule.server";
 import type { ResumeDeliveryScheduleResolution } from "../../utils/deliveryDate";
+import {
+  isUnpaidCycleDeliveryFeasible,
+  resolveResumeCycleAnchor,
+} from "../../utils/subscriptionRecoveryDeadline";
 
 /** Calendar was not secured after activate — never treat resume as successful. */
 export const PORTAL_SCHEDULED_RESUME_CALENDAR_UNSECURED_ERROR =
@@ -32,10 +38,75 @@ export type PortalResumeMode =
       resumeSchedule: ResumeDeliveryScheduleResolution;
     };
 
-type RecoverySnapshot = {
-  failureCount: number;
-  status: string;
+export type PortalResumeClaimSnapshot = {
+  billingCycleDueAt?: Date | string | null;
+  billingCycleKey?: string | null;
+  shop?: string | null;
+  subscriptionMealSelectionId?: string | null;
 } | null;
+
+export type RecoverySnapshot = {
+  billingCycleKey?: string | null;
+  claim?: PortalResumeClaimSnapshot;
+  claimBillingCycleDueAt?: Date | string | null;
+  failureCount: number;
+  finalizationReason?: string | null;
+  recoveryAnchorAt?: Date | string | null;
+  shop?: string | null;
+  status: string;
+  subscriptionMealSelectionId?: string | null;
+} | null;
+
+export const PORTAL_RESUME_ANCHOR_UNCONFIRMED_ERROR =
+  "Impossible de confirmer le cycle impayé. Contactez le support avant de reprendre.";
+
+const resolveResumeRecoveryAnchor = (
+  recovery: RecoverySnapshot,
+  selection?: { id?: string | null; shop?: string | null },
+) => {
+  if (!recovery) {
+    return { ok: false as const, diagnostic: "Aucune recovery.", reason: "missing_anchor" };
+  }
+
+  return resolveResumeCycleAnchor({
+    claim:
+      recovery.claim ??
+      (recovery.claimBillingCycleDueAt || recovery.billingCycleKey
+        ? {
+            billingCycleDueAt: recovery.claimBillingCycleDueAt ?? null,
+            billingCycleKey: recovery.billingCycleKey ?? null,
+            shop: recovery.shop ?? selection?.shop ?? null,
+            subscriptionMealSelectionId:
+              recovery.subscriptionMealSelectionId ?? selection?.id ?? null,
+          }
+        : null),
+    recovery,
+    selectionId: selection?.id ?? recovery.subscriptionMealSelectionId ?? null,
+    shop: selection?.shop ?? recovery.shop ?? null,
+  });
+};
+
+export const shouldPortalResumePayNow = ({
+  now = new Date(),
+  recovery,
+  selection,
+}: {
+  now?: Date;
+  recovery: RecoverySnapshot;
+  selection?: { id?: string | null; shop?: string | null };
+}) => {
+  if (!isPortalRecoveryOverdue(recovery)) {
+    return false;
+  }
+
+  const resolved = resolveResumeRecoveryAnchor(recovery, selection);
+  if (!resolved.ok) {
+    // Never auto-authorize pay_now without a reliable cycle anchor.
+    return false;
+  }
+
+  return isUnpaidCycleDeliveryFeasible({ anchorAt: resolved.anchorAt, now });
+};
 
 type ResumeSelectionScheduleInput = {
   nextScheduledDeliveryDate: string | null;
@@ -47,11 +118,26 @@ export const isPortalRecoveryOverdue = (recovery: RecoverySnapshot) => {
     return false;
   }
 
+  if (
+    recovery.finalizationReason ===
+    RECOVERY_FINALIZATION_REASON.SCHEDULE_ONLY_RESUME
+  ) {
+    return false;
+  }
+
   if (recovery.status === "final_failed") {
     return true;
   }
 
   if (recovery.failureCount > 0 && recovery.status !== "recovered") {
+    return true;
+  }
+
+  if (
+    recovery.status !== "recovered" &&
+    recovery.status !== "final_failed" &&
+    recovery.status.length > 0
+  ) {
     return true;
   }
 
@@ -67,24 +153,51 @@ export const derivePortalResumeUi = ({
   localNextBillingDate,
   now = new Date(),
   recovery,
+  resumeSelection,
   selection,
 }: {
   freshNextBillingDate?: Date | null;
   localNextBillingDate: Date | null;
   now?: Date;
   recovery: RecoverySnapshot;
+  resumeSelection?: { id?: string | null; shop?: string | null };
   selection?: ResumeSelectionScheduleInput;
 }): {
   resumeBlockedMessage: string | null;
   resumeDisplayNextBillingDate: Date | null;
   resumeRequiresPayment: boolean;
 } => {
-  if (isPortalRecoveryOverdue(recovery)) {
+  if (recovery?.status === RECOVERY_STATUS.PROCESSING) {
+    return {
+      resumeBlockedMessage:
+        "Votre reprise est déjà en cours de traitement. Patientez quelques instants avant de réessayer.",
+      resumeDisplayNextBillingDate: null,
+      resumeRequiresPayment: false,
+    };
+  }
+
+  if (shouldPortalResumePayNow({ now, recovery, selection: resumeSelection })) {
     return {
       resumeBlockedMessage: null,
       resumeDisplayNextBillingDate: null,
       resumeRequiresPayment: true,
     };
+  }
+
+  if (isPortalRecoveryOverdue(recovery)) {
+    const resolved = resolveResumeRecoveryAnchor(recovery, resumeSelection);
+    if (!resolved.ok) {
+      console.log("[portal-resume] fail-closed — resume anchor unresolved", {
+        diagnostic: resolved.diagnostic,
+        reason: resolved.reason,
+        selectionId: resumeSelection?.id ?? recovery?.subscriptionMealSelectionId,
+      });
+      return {
+        resumeBlockedMessage: PORTAL_RESUME_ANCHOR_UNCONFIRMED_ERROR,
+        resumeDisplayNextBillingDate: null,
+        resumeRequiresPayment: false,
+      };
+    }
   }
 
   const existingNextBillingDate = freshNextBillingDate ?? localNextBillingDate;
@@ -147,8 +260,39 @@ export const resolvePortalResumeMode = async ({
     };
   }
 
-  if (isPortalRecoveryOverdue(recovery)) {
+  if (recovery?.status === RECOVERY_STATUS.PROCESSING) {
+    return {
+      error:
+        "Votre reprise est déjà en cours de traitement. Patientez quelques instants avant de réessayer.",
+      mode: "blocked",
+    };
+  }
+
+  if (
+    shouldPortalResumePayNow({
+      recovery,
+      selection: { id: selection.id, shop: recovery?.shop ?? null },
+    })
+  ) {
     return { mode: "pay_now" };
+  }
+
+  if (isPortalRecoveryOverdue(recovery)) {
+    const resolved = resolveResumeRecoveryAnchor(recovery, {
+      id: selection.id,
+      shop: recovery?.shop ?? null,
+    });
+    if (!resolved.ok) {
+      console.log("[portal-resume] fail-closed — resume anchor unresolved", {
+        diagnostic: resolved.diagnostic,
+        reason: resolved.reason,
+        selectionId: selection.id,
+      });
+      return {
+        error: PORTAL_RESUME_ANCHOR_UNCONFIRMED_ERROR,
+        mode: "blocked",
+      };
+    }
   }
 
   const freshNextBillingDate = await fetchSubscriptionContractNextBillingDate(
@@ -209,6 +353,7 @@ export type CompletePortalScheduledResumeDeps = {
     selectionId: string;
   }) => Promise<void>;
   resetPausedEmail?: typeof resetSubscriptionPausedEmailSentAt;
+  finalizeRecovery?: typeof finalizeRecoveryAfterScheduledResume;
   now?: () => Date;
 };
 
@@ -269,6 +414,8 @@ export const completePortalScheduledResume = async ({
     deps.ensureSelectionPaused ?? defaultEnsureSelectionPaused;
   const resetPausedEmail =
     deps.resetPausedEmail ?? resetSubscriptionPausedEmailSentAt;
+  const finalizeRecovery =
+    deps.finalizeRecovery ?? finalizeRecoveryAfterScheduledResume;
   const now = deps.now ?? (() => new Date());
 
   const activateResult = await activate(admin, subscriptionContractId, {
@@ -357,5 +504,62 @@ export const completePortalScheduledResume = async ({
     };
   }
 
+  try {
+    await finalizeRecovery({ selectionId });
+  } catch (error) {
+    console.log("[portal-resume] recovery close failed after schedule_only", {
+      error: error instanceof Error ? error.message : String(error),
+      selectionId,
+      subscriptionContractId,
+    });
+  }
+
   return { ok: true };
+};
+
+export const attachPortalResumeRecoveryContext = async ({
+  recovery,
+  selection,
+}: {
+  recovery: RecoverySnapshot;
+  selection: { id: string; shop: string };
+}): Promise<RecoverySnapshot> => {
+  if (!recovery) {
+    return null;
+  }
+
+  const claim = recovery.billingCycleKey
+    ? await prisma.subscriptionBillingCycleClaim.findUnique({
+        where: {
+          subscriptionMealSelectionId_billingCycleKey: {
+            billingCycleKey: recovery.billingCycleKey,
+            subscriptionMealSelectionId: selection.id,
+          },
+        },
+      })
+    : null;
+
+  return {
+    ...recovery,
+    claim: claim
+      ? {
+          billingCycleDueAt: claim.billingCycleDueAt,
+          billingCycleKey: claim.billingCycleKey,
+          shop: claim.shop,
+          subscriptionMealSelectionId: claim.subscriptionMealSelectionId,
+        }
+      : recovery.claimBillingCycleDueAt
+        ? {
+            billingCycleDueAt: recovery.claimBillingCycleDueAt,
+            billingCycleKey: recovery.billingCycleKey ?? null,
+            shop: selection.shop,
+            subscriptionMealSelectionId: selection.id,
+          }
+        : null,
+    claimBillingCycleDueAt:
+      claim?.billingCycleDueAt ?? recovery.claimBillingCycleDueAt ?? null,
+    shop: recovery.shop ?? selection.shop,
+    subscriptionMealSelectionId:
+      recovery.subscriptionMealSelectionId ?? selection.id,
+  };
 };

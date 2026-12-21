@@ -6,8 +6,11 @@ import {
   isOpenRecoveryStatus,
   MAX_RECOVERY_FAILURES,
   PAYMENT_EMAIL_COOLDOWN_MS,
+  RECOVERY_DEADLINE_OUTCOME,
+  RECOVERY_FINALIZATION_REASON,
   RECOVERY_STATUS,
   type PaymentUpdateUnavailableReason,
+  type RecoveryFinalizationReason,
   type RecoveryStatus,
 } from "../constants/subscriptionPaymentRecovery";
 import { EMAIL_EVENT_TYPE } from "../constants/emailEvent";
@@ -37,7 +40,12 @@ import {
   ensureAndProcessEmailEventImmediately,
   ensureSubscriptionPauseEmailEpisode,
 } from "./email/email-outbox-event-driven.server";
-import { computeNextSubscriptionCycleRetryAt } from "../utils/subscriptionCycleBilling";
+import {
+  isRecoveryBankWindowOpen,
+  resolveDeadlinesElapsed,
+  resolveNextRecoveryDeadlineAt,
+  resolveRecoveryAnchorAt,
+} from "../utils/subscriptionRecoveryDeadline";
 import { captureTechnicalError } from "./observability/captureTechnicalError.server";
 import { isSubscriptionBillingIncidentHeld } from "../constants/subscriptionBillingIncidentHold";
 import {
@@ -52,6 +60,7 @@ import {
 } from "./subscriptionBillingGate.server";
 import {
   fetchShopifyBillingCycles,
+  resolveBillableShopifyCycle,
   resolveHistoricalAttemptedCycle,
 } from "./shopifySubscriptionBillingCycle.server";
 import {
@@ -74,44 +83,54 @@ export {
   isOpenRecoveryStatus,
   MAX_RECOVERY_FAILURES,
   PAYMENT_EMAIL_COOLDOWN_MS,
+  RECOVERY_DEADLINE_OUTCOME,
+  RECOVERY_FINALIZATION_REASON,
   RECOVERY_STATUS,
   type PaymentUpdateUnavailableReason,
+  type RecoveryFinalizationReason,
   type RecoveryStatus,
 } from "../constants/subscriptionPaymentRecovery";
 
 export const resolvePaymentRecoveryNextRetryAt = ({
+  anchorAt,
   nextFailureCount,
+  now,
   reference,
 }: {
+  anchorAt?: Date | null;
   nextFailureCount: number;
-  reference: Date;
+  now?: Date;
+  reference?: Date;
 }): Date | null => {
   if (nextFailureCount >= MAX_RECOVERY_FAILURES) {
     return null;
   }
 
-  if (nextFailureCount !== 1 && nextFailureCount !== 2) {
+  if (!anchorAt) {
     return null;
   }
 
-  return computeNextSubscriptionCycleRetryAt(reference, nextFailureCount);
+  return resolveNextRecoveryDeadlineAt({
+    anchorAt,
+    now: now ?? reference ?? new Date(),
+  });
 };
 
 /** Next poll while waiting for a valid PM — does not consume bank failureCount. */
 export const resolvePaymentMethodWaitNextRetryAt = ({
+  anchorAt,
   now,
-  referenceFailureCount,
 }: {
+  anchorAt?: Date | null;
   now: Date;
-  /** Existing bank failureCount (usually 1) — schedules Sun then Mon slots. */
-  referenceFailureCount: number;
+  /** Kept for call-site compatibility; deadlines no longer depend on failureCount. */
+  referenceFailureCount?: number;
 }) => {
-  const retryNumber =
-    referenceFailureCount <= 1 ? 1 : referenceFailureCount === 2 ? 2 : 1;
-  return resolvePaymentRecoveryNextRetryAt({
-    nextFailureCount: retryNumber,
-    reference: now,
-  });
+  if (!anchorAt) {
+    return null;
+  }
+
+  return resolveNextRecoveryDeadlineAt({ anchorAt, now });
 };
 
 const subscriptionContractPauseMutation = `#graphql
@@ -292,13 +311,371 @@ const pauseSubscriptionContract = async (
       .join(" ") ?? "";
 
   if (userErrorMessage) {
+    if (/already paused|is paused|status.*paused/i.test(userErrorMessage)) {
+      return { ok: true as const };
+    }
     return { error: userErrorMessage };
   }
 
   return { ok: true as const };
 };
 
-const inspectContractPaymentMethodForRecovery = async (
+const resolveAnchorForRecoveryCycle = async ({
+  admin,
+  billingCycleKey,
+  selectionId,
+  subscriptionContractId,
+}: {
+  admin?: ShopifyAdminGraphql;
+  billingCycleKey: string;
+  selectionId: string;
+  subscriptionContractId: string | null;
+}) => {
+  const cycleIndex = extractShopifyCycleIndexFromBillingKey(billingCycleKey);
+  const claim =
+    cycleIndex == null
+      ? null
+      : await findBillingCycleClaimByShopifyCycle(selectionId, cycleIndex);
+
+  const fromClaim = resolveRecoveryAnchorAt({
+    claimBillingCycleDueAt: claim?.billingCycleDueAt ?? null,
+  });
+  if (fromClaim.ok) {
+    return { ...fromClaim, claim };
+  }
+
+  if (!admin || !subscriptionContractId || cycleIndex == null) {
+    return { ok: false as const, reason: fromClaim.reason, claim };
+  }
+
+  try {
+    const cycles = await fetchShopifyBillingCycles({
+      admin,
+      subscriptionContractId,
+    });
+    const snapshot = cycles.find((cycle) => cycle.cycleIndex === cycleIndex);
+    const fromBounds = resolveRecoveryAnchorAt({
+      claimBillingCycleDueAt: null,
+      cycleEndAt: snapshot?.cycleEndAt ?? null,
+      cycleStartAt: snapshot?.cycleStartAt ?? null,
+    });
+    return { ...fromBounds, claim };
+  } catch (error) {
+    captureTechnicalError(error, {
+      errorCode: "recovery_anchor_unresolved",
+      selectionId,
+      source: "payment_recovery",
+      subscriptionContractId,
+    });
+    return { ok: false as const, reason: "bounds_unresolved" as const, claim };
+  }
+};
+
+const sendPausedEmail = async ({
+  cause,
+  selection,
+}: {
+  cause: "payment_final_failure" | "payment_method_unavailable";
+  selection: SubscriptionMealSelection;
+}) => {
+  try {
+    const episodeId = await ensureSubscriptionPauseEmailEpisode(selection.id);
+    await ensureAndProcessEmailEventImmediately({
+      backfillStamp: (event) =>
+        backfillSubscriptionPausedStampFromSentEvent({
+          episodeId,
+          event,
+          selectionId: selection.id,
+        }),
+      input: {
+        eventType: EMAIL_EVENT_TYPE.SUBSCRIPTION_PAUSED,
+        idempotencyKey: buildSubscriptionPausedEmailEventIdempotencyKey(
+          selection.id,
+          episodeId,
+        ),
+        metaJson: buildSubscriptionPausedEmailEventMetaJson({
+          cause,
+          episodeId,
+        }),
+        referenceId: selection.id,
+        referenceType: EMAIL_EVENT_REFERENCE_TYPE_SUBSCRIPTION_SELECTION,
+        shop: selection.shop,
+      },
+    });
+  } catch (error) {
+    console.log("[paymentRecovery] subscription-paused EmailEvent failed", {
+      error: error instanceof Error ? error.message : error,
+      selectionId: selection.id,
+    });
+  }
+};
+
+export const pauseAndFinalizeRecovery = async ({
+  admin,
+  cause,
+  failureCount,
+  lastDeadlineOutcome,
+  reason,
+  recoveryId,
+  selection,
+}: {
+  admin: ShopifyAdminGraphql;
+  cause: "payment_final_failure" | "payment_method_unavailable";
+  failureCount: number;
+  lastDeadlineOutcome: string;
+  reason: RecoveryFinalizationReason;
+  recoveryId: string;
+  selection: SubscriptionMealSelection;
+}) => {
+  const now = new Date();
+  if (!selection.subscriptionContractId) {
+    return { ok: false as const, error: "missing_contract" };
+  }
+
+  const existing = await db.subscriptionPaymentRecovery.findUnique({
+    where: { id: recoveryId },
+  });
+  if (existing?.status === RECOVERY_STATUS.FINAL_FAILED && existing.finalizedAt) {
+    return { ok: true as const, alreadyFinalized: true };
+  }
+  if (existing?.status === RECOVERY_STATUS.RECOVERED) {
+    return { ok: true as const, alreadyFinalized: true };
+  }
+
+  const pauseResult = await pauseSubscriptionContract(
+    admin,
+    selection.subscriptionContractId,
+  );
+
+  if (pauseResult.error) {
+    await db.subscriptionPaymentRecovery.update({
+      data: {
+        failureCount,
+        lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+        lastErrorMessage: `Pause Shopify impossible : ${pauseResult.error}`,
+        nextRetryAt: new Date(now.getTime() + 60 * 60 * 1000),
+        status: RECOVERY_STATUS.RETRY_SCHEDULED,
+      },
+      where: { id: recoveryId },
+    });
+    return {
+      alreadyFinalized: false,
+      ok: false as const,
+      pauseError: pauseResult.error,
+    };
+  }
+
+  await db.subscriptionMealSelection.update({
+    data: { active: false, status: "paused" },
+    where: { id: selection.id },
+  });
+
+  await db.subscriptionPaymentRecovery.update({
+    data: {
+      deadlinesElapsed: Math.max(existing?.deadlinesElapsed ?? 0, 3),
+      failureCount,
+      finalPausedAt: now,
+      finalizationReason: reason,
+      finalizedAt: existing?.finalizedAt ?? now,
+      lastDeadlineOutcome,
+      nextRetryAt: null,
+      status: RECOVERY_STATUS.FINAL_FAILED,
+    },
+    where: { id: recoveryId },
+  });
+
+  await sendPausedEmail({ cause, selection });
+
+  return {
+    alreadyFinalized: false,
+    ok: true as const,
+    pauseError: undefined,
+  };
+};
+
+export const repairDivergentRecoveryFinalization = async ({
+  admin,
+  recoveryId,
+  selection,
+}: {
+  admin: ShopifyAdminGraphql;
+  recoveryId: string;
+  selection: SubscriptionMealSelection;
+}) => {
+  const recovery = await db.subscriptionPaymentRecovery.findUnique({
+    where: { id: recoveryId },
+  });
+  if (!recovery || !selection.subscriptionContractId) {
+    return { repaired: false };
+  }
+
+  if (
+    recovery.status === RECOVERY_STATUS.FINAL_FAILED &&
+    recovery.finalizationReason !==
+      RECOVERY_FINALIZATION_REASON.CONTRACT_CANCELLED &&
+    recovery.finalizationReason !==
+      RECOVERY_FINALIZATION_REASON.SCHEDULE_ONLY_RESUME &&
+    (selection.status !== "paused" || selection.active)
+  ) {
+    const pauseResult = await pauseSubscriptionContract(
+      admin,
+      selection.subscriptionContractId,
+    );
+    if (!pauseResult.error) {
+      await db.subscriptionMealSelection.update({
+        data: { active: false, status: "paused" },
+        where: { id: selection.id },
+      });
+      if (!recovery.finalPausedAt) {
+        await db.subscriptionPaymentRecovery.update({
+          data: { finalPausedAt: new Date() },
+          where: { id: recovery.id },
+        });
+      }
+      return { repaired: true };
+    }
+  }
+
+  return { repaired: false };
+};
+
+export const closeOpenRecoveriesForCancelledSelection = async ({
+  selectionId,
+}: {
+  selectionId: string;
+}) => {
+  const now = new Date();
+  const open = await db.subscriptionPaymentRecovery.findMany({
+    where: {
+      status: {
+        in: ACTIVE_RECOVERY_STATUSES.filter(
+          (status) => status !== RECOVERY_STATUS.PROCESSING,
+        ),
+      },
+      subscriptionMealSelectionId: selectionId,
+    },
+  });
+
+  if (open.length === 0) {
+    return { closed: 0 };
+  }
+
+  const result = await db.subscriptionPaymentRecovery.updateMany({
+    data: {
+      finalizationReason: RECOVERY_FINALIZATION_REASON.CONTRACT_CANCELLED,
+      finalizedAt: now,
+      lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.CANCELLED,
+      nextRetryAt: null,
+      status: RECOVERY_STATUS.FINAL_FAILED,
+    },
+    where: {
+      id: { in: open.map((row) => row.id) },
+      status: { in: [...ACTIVE_RECOVERY_STATUSES] },
+    },
+  });
+
+  return { closed: result.count };
+};
+
+export const ensureUnpaidCycleRecoveryWithoutBankAttempt = async ({
+  admin,
+  billingCycleKey,
+  lastErrorMessage,
+  selection,
+}: {
+  admin: ShopifyAdminGraphql;
+  billingCycleKey: string;
+  lastErrorMessage: string;
+  selection: SubscriptionMealSelection;
+}) => {
+  const now = new Date();
+  const anchor = await resolveAnchorForRecoveryCycle({
+    admin,
+    billingCycleKey,
+    selectionId: selection.id,
+    subscriptionContractId: selection.subscriptionContractId,
+  });
+
+  if (!anchor.ok) {
+    captureTechnicalError(
+      new Error(`recovery_anchor_fail_closed: ${anchor.reason}`),
+      {
+        billingCycleKey,
+        errorCode: "recovery_anchor_fail_closed",
+        selectionId: selection.id,
+        source: "payment_recovery",
+      },
+    );
+    return { ok: false as const, reason: anchor.reason };
+  }
+
+  const nextRetryAt = resolveNextRecoveryDeadlineAt({
+    anchorAt: anchor.anchorAt,
+    now,
+  });
+  const deadlinesElapsed = resolveDeadlinesElapsed({
+    anchorAt: anchor.anchorAt,
+    now,
+  });
+  const lastDeadlineReached = !nextRetryAt;
+
+  const existing = await db.subscriptionPaymentRecovery.findUnique({
+    where: {
+      subscriptionMealSelectionId_billingCycleKey: {
+        billingCycleKey,
+        subscriptionMealSelectionId: selection.id,
+      },
+    },
+  });
+
+  if (
+    existing?.status === RECOVERY_STATUS.FINAL_FAILED ||
+    existing?.status === RECOVERY_STATUS.RECOVERED
+  ) {
+    return { ok: true as const, recovery: existing };
+  }
+
+  const data = {
+    deadlinesElapsed: Math.max(existing?.deadlinesElapsed ?? 0, deadlinesElapsed),
+    lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.MISSING_PAYMENT_METHOD,
+    lastErrorCode: "missing_payment_method",
+    lastErrorMessage,
+    nextRetryAt: lastDeadlineReached ? null : nextRetryAt,
+    recoveryAnchorAt: anchor.anchorAt,
+    status: RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
+  };
+
+  const recovery = existing
+    ? await db.subscriptionPaymentRecovery.update({
+        data,
+        where: { id: existing.id },
+      })
+    : await db.subscriptionPaymentRecovery.create({
+        data: {
+          ...data,
+          billingCycleKey,
+          failureCount: 0,
+          shop: selection.shop,
+          subscriptionMealSelectionId: selection.id,
+        },
+      });
+
+  if (lastDeadlineReached) {
+    await pauseAndFinalizeRecovery({
+      admin,
+      cause: "payment_method_unavailable",
+      failureCount: recovery.failureCount,
+      lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.MISSING_PAYMENT_METHOD,
+      reason: RECOVERY_FINALIZATION_REASON.LAST_DEADLINE_UNPAID,
+      recoveryId: recovery.id,
+      selection,
+    });
+  }
+
+  return { ok: true as const, recovery };
+};
+
+export const inspectContractPaymentMethodForRecovery = async (
   admin: ShopifyAdminGraphql,
   subscriptionContractId: string,
 ): Promise<RecoveryPaymentMethodAvailability> => {
@@ -325,6 +702,69 @@ const inspectContractPaymentMethodForRecovery = async (
           : "Impossible de lire le moyen de paiement.",
     };
   }
+};
+
+export const applyInitialBillingPaymentMethodGate = async ({
+  admin,
+  now = new Date(),
+  selection,
+}: {
+  admin: ShopifyAdminGraphql;
+  now?: Date;
+  selection: SubscriptionMealSelection;
+}): Promise<
+  | { action: "proceed" }
+  | { action: "missing_payment_method"; reason: string }
+  | { action: "technical_hold"; reason: string }
+  | { action: "cycle_unresolved"; reason: string }
+> => {
+  if (!selection.subscriptionContractId || !selection.nextBillingDate) {
+    return { action: "proceed" };
+  }
+
+  const paymentMethod = await inspectContractPaymentMethodForRecovery(
+    admin,
+    selection.subscriptionContractId,
+  );
+
+  if (paymentMethod.kind === "available") {
+    return { action: "proceed" };
+  }
+
+  if (paymentMethod.kind === "temporary_read_error") {
+    return { action: "technical_hold", reason: paymentMethod.reason };
+  }
+
+  const resolved = await resolveBillableShopifyCycle({
+    admin,
+    nextBillingDate: selection.nextBillingDate,
+    now,
+    subscriptionContractId: selection.subscriptionContractId,
+  });
+
+  if (
+    resolved.action === "block_unresolvable" ||
+    resolved.action === "block_ambiguous"
+  ) {
+    return { action: "cycle_unresolved", reason: resolved.reason };
+  }
+
+  if (resolved.action === "already_paid") {
+    return { action: "proceed" };
+  }
+
+  const billingCycleKey = buildBillingCycleKeyFromShopifyCycle(
+    selection.id,
+    resolved.shopifyCycleIndex,
+  );
+  await ensureUnpaidCycleRecoveryWithoutBankAttempt({
+    admin,
+    billingCycleKey,
+    lastErrorMessage: paymentMethod.reason,
+    selection,
+  });
+
+  return { action: "missing_payment_method", reason: paymentMethod.reason };
 };
 
 const fetchContractPaymentMethodId = async (
@@ -639,16 +1079,6 @@ const scheduleRecoveryAfterFailure = async ({
 }) => {
   const now = new Date();
 
-  // Converge claim even when recovery row is a duplicate — unlocks stuck submitted.
-  if (billingResult.status === "failure") {
-    await reconcileBillingCycleClaimOnConfirmedFailure({
-      billingAttemptId: billingResult.attemptId,
-      billingCycleKey,
-      errorMessage: billingResult.errorMessage,
-      selectionId: selection.id,
-    });
-  }
-
   const existing = await db.subscriptionPaymentRecovery.findUnique({
     where: {
       subscriptionMealSelectionId_billingCycleKey: {
@@ -656,6 +1086,54 @@ const scheduleRecoveryAfterFailure = async ({
         subscriptionMealSelectionId: selection.id,
       },
     },
+  });
+
+  if (
+    existing?.status === RECOVERY_STATUS.FINAL_FAILED ||
+    existing?.status === RECOVERY_STATUS.RECOVERED
+  ) {
+    console.log("[paymentRecovery] terminal recovery left unchanged after delayed failure", {
+      billingCycleKey,
+      failureCount: existing.failureCount,
+      finalizationReason: existing.finalizationReason,
+      recoveryId: existing.id,
+      selectionId: selection.id,
+      status: existing.status,
+    });
+    return existing;
+  }
+
+  if (billingResult.status !== "failure") {
+    console.log("[paymentRecovery] unconfirmed payment — no bank failure recorded", {
+      attemptId: billingResult.attemptId,
+      billingCycleKey,
+      selectionId: selection.id,
+      status: billingResult.status,
+    });
+    if (existing) {
+      await db.subscriptionPaymentRecovery.update({
+        data: {
+          lastBillingAttemptId:
+            billingResult.attemptId ?? existing.lastBillingAttemptId,
+          lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+          lastErrorMessage:
+            billingResult.errorMessage ??
+            "Paiement en cours ou résultat incertain.",
+          nextRetryAt: null,
+          status: RECOVERY_STATUS.PROCESSING,
+        },
+        where: { id: existing.id },
+      });
+    }
+    return existing;
+  }
+
+  // Converge claim even when recovery row is a duplicate — unlocks stuck submitted.
+  await reconcileBillingCycleClaimOnConfirmedFailure({
+    billingAttemptId: billingResult.attemptId,
+    billingCycleKey,
+    errorMessage: billingResult.errorMessage,
+    selectionId: selection.id,
   });
 
   if (isRecoveryFailureAlreadyRecorded(existing, billingResult.attemptId)) {
@@ -674,22 +1152,61 @@ const scheduleRecoveryAfterFailure = async ({
     return existing;
   }
 
-  const nextRetryAt = resolvePaymentRecoveryNextRetryAt({
-    nextFailureCount,
-    reference: now,
+  const anchor = await resolveAnchorForRecoveryCycle({
+    admin,
+    billingCycleKey,
+    selectionId: selection.id,
+    subscriptionContractId: selection.subscriptionContractId,
   });
 
+  if (!anchor.ok) {
+    captureTechnicalError(
+      new Error(`recovery_anchor_fail_closed: ${anchor.reason}`),
+      {
+        billingCycleKey,
+        errorCode: "recovery_anchor_fail_closed",
+        selectionId: selection.id,
+        source: "payment_recovery",
+      },
+    );
+  }
+
+  const nextRetryAt =
+    nextFailureCount >= MAX_RECOVERY_FAILURES || !anchor.ok
+      ? null
+      : resolvePaymentRecoveryNextRetryAt({
+          anchorAt: anchor.anchorAt,
+          nextFailureCount,
+          now,
+        });
+  const shouldFinalizeBank =
+    nextFailureCount >= MAX_RECOVERY_FAILURES;
+  const shouldFinalizeLastDeadline =
+    !shouldFinalizeBank && anchor.ok && nextRetryAt == null;
+  const shouldHoldMissingAnchor = !shouldFinalizeBank && !anchor.ok;
+
   const recoveryData = {
+    deadlinesElapsed: anchor.ok
+      ? Math.max(
+          existing?.deadlinesElapsed ?? 0,
+          resolveDeadlinesElapsed({ anchorAt: anchor.anchorAt, now }),
+        )
+      : (existing?.deadlinesElapsed ?? 0),
     failureCount: nextFailureCount,
     lastBillingAttemptId: billingResult.attemptId,
+    lastDeadlineOutcome: shouldHoldMissingAnchor
+      ? RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD
+      : RECOVERY_DEADLINE_OUTCOME.BANK_FAILED,
     lastErrorCode: billingResult.errorCode,
     lastErrorMessage: billingResult.errorMessage,
     lastFailureAt: now,
-    nextRetryAt,
-    status:
-      nextFailureCount >= MAX_RECOVERY_FAILURES
-        ? RECOVERY_STATUS.FINAL_FAILED
-        : RECOVERY_STATUS.RETRY_SCHEDULED,
+    nextRetryAt: shouldHoldMissingAnchor
+      ? new Date(now.getTime() + 60 * 60 * 1000)
+      : shouldFinalizeBank || shouldFinalizeLastDeadline
+        ? now
+        : nextRetryAt,
+    recoveryAnchorAt: anchor.ok ? anchor.anchorAt : existing?.recoveryAnchorAt,
+    status: RECOVERY_STATUS.RETRY_SCHEDULED,
   };
 
   const recovery = existing
@@ -745,69 +1262,21 @@ const scheduleRecoveryAfterFailure = async ({
     }
   }
 
-  if (nextFailureCount >= MAX_RECOVERY_FAILURES && selection.subscriptionContractId) {
-    const pauseResult = await pauseSubscriptionContract(
+  if (
+    (shouldFinalizeBank || shouldFinalizeLastDeadline) &&
+    selection.subscriptionContractId
+  ) {
+    await pauseAndFinalizeRecovery({
       admin,
-      selection.subscriptionContractId,
-    );
-
-    await db.subscriptionMealSelection.update({
-      data: { active: false, status: "paused" },
-      where: { id: selection.id },
+      cause: "payment_final_failure",
+      failureCount: nextFailureCount,
+      lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.BANK_FAILED,
+      reason: shouldFinalizeBank
+        ? RECOVERY_FINALIZATION_REASON.BANK_FAILURES_EXHAUSTED
+        : RECOVERY_FINALIZATION_REASON.LAST_DEADLINE_UNPAID,
+      recoveryId: recovery.id,
+      selection,
     });
-
-    await db.subscriptionPaymentRecovery.update({
-      data: {
-        finalPausedAt: now,
-        status: RECOVERY_STATUS.FINAL_FAILED,
-        ...(pauseResult.error
-          ? {
-              lastErrorMessage: `${billingResult.errorMessage ?? "Échec final."} (Pause Shopify : ${pauseResult.error})`,
-            }
-          : {}),
-      },
-      where: { id: recovery.id },
-    });
-
-    console.log("[paymentRecovery] final failure — subscription paused", {
-      billingCycleKey,
-      selectionId: selection.id,
-    });
-
-    if (!pauseResult.error) {
-      try {
-        const episodeId = await ensureSubscriptionPauseEmailEpisode(
-          selection.id,
-        );
-        await ensureAndProcessEmailEventImmediately({
-          backfillStamp: (event) =>
-            backfillSubscriptionPausedStampFromSentEvent({
-              episodeId,
-              event,
-              selectionId: selection.id,
-            }),
-          input: {
-            eventType: EMAIL_EVENT_TYPE.SUBSCRIPTION_PAUSED,
-            idempotencyKey: buildSubscriptionPausedEmailEventIdempotencyKey(
-              selection.id,
-              episodeId,
-            ),
-            metaJson: buildSubscriptionPausedEmailEventMetaJson({
-              cause: "payment_final_failure",
-              episodeId,
-            }),
-            referenceId: selection.id,
-            referenceType: EMAIL_EVENT_REFERENCE_TYPE_SUBSCRIPTION_SELECTION,
-            shop: selection.shop,
-          },
-        });
-      } catch (error) {
-        console.log("[paymentRecovery] subscription-paused EmailEvent failed", {
-          error: error instanceof Error ? error.message : error,
-          selectionId: selection.id,
-        });
-      }
-    }
   }
 
   return recovery;
@@ -1259,6 +1728,80 @@ export const reconcileSelectionBillingAttemptState = async ({
   return selection;
 };
 
+export const holdUnconfirmedAutomaticBilling = async ({
+  billingResult,
+  selection,
+}: {
+  billingResult: TriggerBillingAttemptResult;
+  selection: SubscriptionMealSelection;
+}) => {
+  const claim = billingResult.attemptId
+    ? await findBillingCycleClaimByBillingAttemptId({
+        billingAttemptId: billingResult.attemptId,
+        selectionId: selection.id,
+      })
+    : null;
+
+  if (!claim?.billingCycleKey) {
+    captureTechnicalError(
+      new Error("unconfirmed_billing_without_claim"),
+      {
+        attemptId: billingResult.attemptId,
+        errorCode: "unconfirmed_billing_without_claim",
+        selectionId: selection.id,
+        source: "payment_recovery",
+      },
+    );
+    return;
+  }
+
+  const existing = await db.subscriptionPaymentRecovery.findUnique({
+    where: {
+      subscriptionMealSelectionId_billingCycleKey: {
+        billingCycleKey: claim.billingCycleKey,
+        subscriptionMealSelectionId: selection.id,
+      },
+    },
+  });
+
+  const data = {
+    lastBillingAttemptId:
+      billingResult.attemptId ?? existing?.lastBillingAttemptId ?? null,
+    lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+    lastErrorMessage:
+      billingResult.errorMessage ??
+      "Paiement en cours ou résultat incertain.",
+    nextRetryAt: null,
+    recoveryAnchorAt:
+      existing?.recoveryAnchorAt ?? claim.billingCycleDueAt ?? null,
+    status: RECOVERY_STATUS.PROCESSING,
+  };
+
+  if (existing) {
+    if (
+      existing.status === RECOVERY_STATUS.RECOVERED ||
+      existing.status === RECOVERY_STATUS.FINAL_FAILED
+    ) {
+      return;
+    }
+    await db.subscriptionPaymentRecovery.update({
+      data,
+      where: { id: existing.id },
+    });
+    return;
+  }
+
+  await db.subscriptionPaymentRecovery.create({
+    data: {
+      ...data,
+      billingCycleKey: claim.billingCycleKey,
+      failureCount: 0,
+      shop: selection.shop,
+      subscriptionMealSelectionId: selection.id,
+    },
+  });
+};
+
 export const handleAutomaticBillingFailure = async ({
   admin,
   billingResult,
@@ -1272,10 +1815,12 @@ export const handleAutomaticBillingFailure = async ({
     return;
   }
 
-  if (
-    billingResult.status !== "failure" &&
-    billingResult.status !== "unknown"
-  ) {
+  if (billingResult.status === "unknown") {
+    await holdUnconfirmedAutomaticBilling({ billingResult, selection });
+    return;
+  }
+
+  if (billingResult.status !== "failure") {
     return;
   }
 
@@ -1292,6 +1837,157 @@ export const handleAutomaticBillingFailure = async ({
     selection,
     source: "cron",
   });
+};
+
+export const finalizeRecoveryAfterScheduledResume = async ({
+  now = new Date(),
+  selectionId,
+}: {
+  now?: Date;
+  selectionId: string;
+}) => {
+  const selection = await db.subscriptionMealSelection.findUnique({
+    where: { id: selectionId },
+  });
+  if (!selection) {
+    return { closed: 0, reason: "missing_selection" as const };
+  }
+
+  const recoveries = await db.subscriptionPaymentRecovery.findMany({
+    where: {
+      status: {
+        in: [...ACTIVE_RECOVERY_STATUSES, RECOVERY_STATUS.FINAL_FAILED],
+      },
+      subscriptionMealSelectionId: selectionId,
+    },
+  });
+
+  if (recoveries.length === 0) {
+    return { closed: 0, reason: "none" as const };
+  }
+
+  let closed = 0;
+  for (const recovery of recoveries) {
+    if (
+      recovery.shop !== selection.shop ||
+      recovery.subscriptionMealSelectionId !== selection.id
+    ) {
+      console.log("[portal-resume] skip recovery close — association mismatch", {
+        recoveryId: recovery.id,
+        selectionId,
+      });
+      continue;
+    }
+
+    if (recovery.status === RECOVERY_STATUS.PROCESSING) {
+      console.log("[portal-resume] skip recovery close — payment still processing", {
+        recoveryId: recovery.id,
+        selectionId,
+      });
+      continue;
+    }
+
+    if (
+      recovery.status === RECOVERY_STATUS.FINAL_FAILED &&
+      recovery.finalizationReason ===
+        RECOVERY_FINALIZATION_REASON.SCHEDULE_ONLY_RESUME
+    ) {
+      if (recovery.nextRetryAt) {
+        await db.subscriptionPaymentRecovery.update({
+          data: { nextRetryAt: null },
+          where: { id: recovery.id },
+        });
+      }
+      closed += 1;
+      continue;
+    }
+
+    const claim = await db.subscriptionBillingCycleClaim.findUnique({
+      where: {
+        subscriptionMealSelectionId_billingCycleKey: {
+          billingCycleKey: recovery.billingCycleKey,
+          subscriptionMealSelectionId: selection.id,
+        },
+      },
+    });
+
+    if (
+      claim &&
+      (claim.shop !== selection.shop ||
+        claim.subscriptionMealSelectionId !== selection.id ||
+        claim.billingCycleKey !== recovery.billingCycleKey)
+    ) {
+      console.log("[portal-resume] skip recovery close — claim association mismatch", {
+        recoveryId: recovery.id,
+        selectionId,
+      });
+      continue;
+    }
+
+    if (claim?.status === "succeeded" && claim.shopifyOrderId) {
+      await closeRecoveryOnSuccessfulOrder({
+        billingCycleKey: recovery.billingCycleKey,
+        orderId: claim.shopifyOrderId,
+        selectionId: selection.id,
+      });
+      continue;
+    }
+
+    if (
+      claim?.status === "uncertain" ||
+      claim?.status === "submitted" ||
+      claim?.status === "claimed"
+    ) {
+      console.log("[portal-resume] skip recovery close — payment not confirmed failed", {
+        claimStatus: claim.status,
+        recoveryId: recovery.id,
+        selectionId,
+      });
+      continue;
+    }
+
+    if (recovery.recoveryAnchorAt && claim?.billingCycleDueAt) {
+      const stored = resolveRecoveryAnchorAt({
+        claimBillingCycleDueAt: recovery.recoveryAnchorAt,
+      });
+      const fromClaim = resolveRecoveryAnchorAt({
+        claimBillingCycleDueAt: claim.billingCycleDueAt,
+      });
+      if (
+        stored.ok &&
+        fromClaim.ok &&
+        stored.anchorAt.getTime() !== fromClaim.anchorAt.getTime()
+      ) {
+        console.log("[portal-resume] skip recovery close — anchors diverge", {
+          claimDue: fromClaim.anchorAt.toISOString(),
+          recoveryAnchorAt: stored.anchorAt.toISOString(),
+          recoveryId: recovery.id,
+          selectionId,
+        });
+        continue;
+      }
+    }
+
+    await db.subscriptionPaymentRecovery.update({
+      data: {
+        failureCount: recovery.failureCount,
+        finalizationReason: RECOVERY_FINALIZATION_REASON.SCHEDULE_ONLY_RESUME,
+        finalizedAt: recovery.finalizedAt ?? now,
+        nextRetryAt: null,
+        recoveryAnchorAt:
+          recovery.recoveryAnchorAt ?? claim?.billingCycleDueAt ?? null,
+        status: RECOVERY_STATUS.FINAL_FAILED,
+      },
+      where: { id: recovery.id },
+    });
+    closed += 1;
+  }
+
+  console.log("[portal-resume] schedule_only recovery finalized", {
+    closed,
+    selectionId,
+  });
+  return { closed, reason: "finalized" as const };
 };
 
 export const closeRecoveryOnSuccessfulOrder = async ({
@@ -1348,6 +2044,8 @@ export const closeRecoveryOnSuccessfulOrder = async ({
 
   const updateResult = await db.subscriptionPaymentRecovery.updateMany({
     data: {
+      finalizedAt: new Date(),
+      lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.PAID,
       nextRetryAt: null,
       status: RECOVERY_STATUS.RECOVERED,
     },
@@ -1538,7 +2236,6 @@ export const buildDueRecoveryRetriesWhere = ({
       status: RECOVERY_STATUS.PROCESSING,
     },
     {
-      failureCount: { lt: MAX_RECOVERY_FAILURES },
       nextRetryAt: { lte: now },
       status: {
         in: [
@@ -1687,6 +2384,92 @@ export const processDueRecoveryRetries = async (
 
   const now = resolveRecoveryWorkerNow(options);
 
+  const postponedOpenRecoveries = await db.subscriptionPaymentRecovery.findMany({
+    include: { subscriptionMealSelection: true },
+    where: {
+      shop,
+      nextRetryAt: { gt: now },
+      status: {
+        in: [
+          RECOVERY_STATUS.RETRY_SCHEDULED,
+          RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
+          RECOVERY_STATUS.EMAIL_SEND_FAILED,
+        ],
+      },
+      ...(options?.selectionId
+        ? { subscriptionMealSelectionId: options.selectionId }
+        : {}),
+    },
+  });
+  for (const postponed of postponedOpenRecoveries) {
+    const cycleIndex = extractShopifyCycleIndexFromBillingKey(
+      postponed.billingCycleKey,
+    );
+    const claim =
+      cycleIndex == null
+        ? null
+        : await findBillingCycleClaimByShopifyCycle(
+            postponed.subscriptionMealSelectionId,
+            cycleIndex,
+          );
+    const due = claim?.billingCycleDueAt ?? postponed.recoveryAnchorAt ?? null;
+    const anchor = resolveRecoveryAnchorAt({ claimBillingCycleDueAt: due });
+    if (
+      anchor.ok &&
+      !isRecoveryBankWindowOpen({ anchorAt: anchor.anchorAt, now })
+    ) {
+      console.log(
+        "[paymentRecovery] postponed recovery outside business window — not auto-finalized",
+        {
+          billingCycleKey: postponed.billingCycleKey,
+          nextRetryAt: postponed.nextRetryAt?.toISOString() ?? null,
+          recoveryId: postponed.id,
+          selectionId: postponed.subscriptionMealSelectionId,
+          shop,
+        },
+      );
+      captureTechnicalError(
+        new Error("postponed_recovery_outside_window"),
+        {
+          errorCode: "postponed_recovery_outside_window",
+          recoveryId: postponed.id,
+          selectionId: postponed.subscriptionMealSelectionId,
+          shop,
+          source: "payment_recovery",
+        },
+      );
+    }
+  }
+
+  const divergentFinalizations = await db.subscriptionPaymentRecovery.findMany({
+    include: { subscriptionMealSelection: true },
+    where: {
+      shop,
+      status: RECOVERY_STATUS.FINAL_FAILED,
+      NOT: {
+        finalizationReason: {
+          in: [
+            RECOVERY_FINALIZATION_REASON.CONTRACT_CANCELLED,
+            RECOVERY_FINALIZATION_REASON.SCHEDULE_ONLY_RESUME,
+          ],
+        },
+      },
+      subscriptionMealSelection: {
+        OR: [{ active: true }, { status: { not: "paused" } }],
+      },
+      ...(options?.selectionId
+        ? { subscriptionMealSelectionId: options.selectionId }
+        : {}),
+    },
+  });
+  for (const recovery of divergentFinalizations) {
+    await repairDivergentRecoveryFinalization({
+      admin,
+      recoveryId: recovery.id,
+      selection: recovery.subscriptionMealSelection,
+    });
+  }
+
   const recoveries = await db.subscriptionPaymentRecovery.findMany({
     include: { subscriptionMealSelection: true },
     where: buildDueRecoveryRetriesWhere({
@@ -1724,7 +2507,23 @@ export const processDueRecoveryRetries = async (
         continue;
       }
 
-      if (isTerminalSubscriptionSelectionStatus(selection.status)) {
+      let workingRecovery = recovery;
+
+      await repairDivergentRecoveryFinalization({
+        admin,
+        recoveryId: workingRecovery.id,
+        selection,
+      });
+
+      if (
+        isTerminalSubscriptionSelectionStatus(selection.status) &&
+        workingRecovery.status !== RECOVERY_STATUS.PROCESSING
+      ) {
+        if (selection.status === "cancelled") {
+          await closeOpenRecoveriesForCancelledSelection({
+            selectionId: selection.id,
+          });
+        }
         console.log("[PAYMENT_RECOVERY] skipped terminal contract", {
           recoveryId: recovery.id,
           selectionId: selection.id,
@@ -1740,8 +2539,6 @@ export const processDueRecoveryRetries = async (
         summary.skipReasons.terminal_contract += 1;
         continue;
       }
-
-      let workingRecovery = recovery;
 
       if (
         workingRecovery.status === RECOVERY_STATUS.PROCESSING &&
@@ -1768,6 +2565,19 @@ export const processDueRecoveryRetries = async (
             selectionId: selection.id,
             status,
           });
+
+          if (status !== "failure") {
+            await db.subscriptionPaymentRecovery.update({
+              data: {
+                lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+                nextRetryAt: null,
+                status: RECOVERY_STATUS.PROCESSING,
+              },
+              where: { id: workingRecovery.id },
+            });
+            summary.skipped += 1;
+            continue;
+          }
 
           const updatedRecovery = await scheduleRecoveryAfterFailure({
               admin,
@@ -2044,7 +2854,20 @@ export const processDueRecoveryRetries = async (
         continue;
       }
 
+      if (
+        billableSelection.status === "cancelled" &&
+        workingRecovery.status === RECOVERY_STATUS.PROCESSING
+      ) {
+        summary.skipped += 1;
+        continue;
+      }
+
       if (isTerminalSubscriptionSelectionStatus(billableSelection.status)) {
+        if (billableSelection.status === "cancelled") {
+          await closeOpenRecoveriesForCancelledSelection({
+            selectionId: billableSelection.id,
+          });
+        }
         console.log("[PAYMENT_RECOVERY] skipped terminal contract", {
           recoveryId: workingRecovery.id,
           selectionId: billableSelection.id,
@@ -2144,8 +2967,66 @@ export const processDueRecoveryRetries = async (
         recoveryCycleIndex,
       );
       const dueFromClaim = recoveryClaim?.billingCycleDueAt ?? null;
+      const storedAnchor = workingRecovery.recoveryAnchorAt ?? null;
 
-      let dueForRetry = dueFromClaim;
+      if (
+        recoveryClaim &&
+        (recoveryClaim.shop !== shop ||
+          recoveryClaim.subscriptionMealSelectionId !== billableSelection.id ||
+          recoveryClaim.billingCycleKey !== workingRecovery.billingCycleKey)
+      ) {
+        console.log(
+          "[paymentRecovery] fail-closed — claim/recovery association mismatch",
+          {
+            billingCycleKey: workingRecovery.billingCycleKey,
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+          },
+        );
+        summary.skipped += 1;
+        continue;
+      }
+
+      if (
+        dueFromClaim &&
+        storedAnchor &&
+        dueFromClaim.getTime() !== storedAnchor.getTime()
+      ) {
+        const claimNormalized = resolveRecoveryAnchorAt({
+          claimBillingCycleDueAt: dueFromClaim,
+        });
+        const storedNormalized = resolveRecoveryAnchorAt({
+          claimBillingCycleDueAt: storedAnchor,
+        });
+        if (
+          !claimNormalized.ok ||
+          !storedNormalized.ok ||
+          claimNormalized.anchorAt.getTime() !== storedNormalized.anchorAt.getTime()
+        ) {
+          console.log(
+            "[paymentRecovery] fail-closed — recovery anchors diverge",
+            {
+              claimDue: dueFromClaim.toISOString(),
+              recoveryAnchorAt: storedAnchor.toISOString(),
+              recoveryId: workingRecovery.id,
+              selectionId: billableSelection.id,
+            },
+          );
+          captureTechnicalError(
+            new Error("recovery_anchor_divergent"),
+            {
+              errorCode: "recovery_anchor_fail_closed",
+              recoveryId: workingRecovery.id,
+              selectionId: billableSelection.id,
+              source: "payment_recovery",
+            },
+          );
+          summary.skipped += 1;
+          continue;
+        }
+      }
+
+      let dueForRetry = dueFromClaim ?? storedAnchor;
       if (!dueForRetry) {
         try {
           const cycles = await fetchShopifyBillingCycles({
@@ -2155,9 +3036,12 @@ export const processDueRecoveryRetries = async (
           const snapshot = cycles.find(
             (cycle) => cycle.cycleIndex === recoveryCycleIndex,
           );
-          dueForRetry = snapshot?.billingAttemptExpectedDate
-            ? new Date(snapshot.billingAttemptExpectedDate)
-            : null;
+          const fromBounds = resolveRecoveryAnchorAt({
+            claimBillingCycleDueAt: null,
+            cycleEndAt: snapshot?.cycleEndAt ?? null,
+            cycleStartAt: snapshot?.cycleStartAt ?? null,
+          });
+          dueForRetry = fromBounds.ok ? fromBounds.anchorAt : null;
         } catch (error) {
           console.log("[paymentRecovery] skipped — cycles unreadable for retry", {
             error: error instanceof Error ? error.message : error,
@@ -2172,6 +3056,72 @@ export const processDueRecoveryRetries = async (
           continue;
         }
       }
+
+      const anchorResolution = resolveRecoveryAnchorAt({
+        claimBillingCycleDueAt: dueForRetry,
+      });
+      if (!anchorResolution.ok) {
+        console.log("[paymentRecovery] fail-closed — recovery anchor unresolved", {
+          reason: anchorResolution.reason,
+          recoveryId: workingRecovery.id,
+          selectionId: billableSelection.id,
+        });
+        captureTechnicalError(
+          new Error(`recovery_anchor_fail_closed: ${anchorResolution.reason}`),
+          {
+            errorCode: "recovery_anchor_fail_closed",
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+            source: "payment_recovery",
+          },
+        );
+        await db.subscriptionPaymentRecovery.update({
+          data: {
+            lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+            lastErrorMessage: `Ancre recovery introuvable (${anchorResolution.reason}).`,
+            nextRetryAt: new Date(now.getTime() + 60 * 60 * 1000),
+          },
+          where: { id: workingRecovery.id },
+        });
+        summary.skipped += 1;
+        continue;
+      }
+
+      if (
+        billableSelection.nextBillingDate &&
+        billableSelection.nextBillingDate.getTime() >
+          anchorResolution.anchorAt.getTime()
+      ) {
+        if (
+          billableSelection.active &&
+          isOpenRecoveryStatus(workingRecovery.status)
+        ) {
+          await finalizeRecoveryAfterScheduledResume({
+            now,
+            selectionId: billableSelection.id,
+          });
+        }
+        console.log(
+          "[paymentRecovery] skipped — recovery cycle superseded by later NBD",
+          {
+            liveNextBillingDate: billableSelection.nextBillingDate.toISOString(),
+            recoveryAnchorAt: anchorResolution.anchorAt.toISOString(),
+            recoveryId: workingRecovery.id,
+            selectionId: billableSelection.id,
+          },
+        );
+        pushRecoveryDiagnostic(summary, {
+          ...diagnosticBase,
+          branch: "skipped_resume",
+        });
+        summary.skipped += 1;
+        continue;
+      }
+
+      const bankWindowOpen = isRecoveryBankWindowOpen({
+        anchorAt: anchorResolution.anchorAt,
+        now,
+      });
 
       if (!dueForRetry) {
         console.log(
@@ -2201,45 +3151,71 @@ export const processDueRecoveryRetries = async (
           billableSelection.subscriptionContractId,
         );
 
+      if (!bankWindowOpen && paymentMethodAvailability.kind === "available") {
+        const finalized = await pauseAndFinalizeRecovery({
+          admin,
+          cause:
+            workingRecovery.failureCount > 0
+              ? "payment_final_failure"
+              : "payment_method_unavailable",
+          failureCount: workingRecovery.failureCount,
+          lastDeadlineOutcome:
+            workingRecovery.lastDeadlineOutcome ??
+            RECOVERY_DEADLINE_OUTCOME.BANK_FAILED,
+          reason: RECOVERY_FINALIZATION_REASON.LAST_DEADLINE_UNPAID,
+          recoveryId: workingRecovery.id,
+          selection: billableSelection,
+        });
+        if (finalized.ok) {
+          summary.paused += 1;
+        } else {
+          summary.errors += 1;
+        }
+        continue;
+      }
+
       if (paymentMethodAvailability.kind !== "available") {
-        let nextWaitAt =
-          paymentMethodAvailability.kind === "temporary_read_error"
-            ? new Date(now.getTime() + 60 * 60 * 1000)
-            : resolvePaymentMethodWaitNextRetryAt({
-                now,
-                referenceFailureCount: Math.max(
-                  1,
-                  workingRecovery.failureCount,
-                ),
-              });
-        if (!nextWaitAt || nextWaitAt.getTime() <= now.getTime()) {
-          nextWaitAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        if (paymentMethodAvailability.kind === "temporary_read_error") {
+          const nextWaitAt = new Date(now.getTime() + 60 * 60 * 1000);
+          await db.subscriptionPaymentRecovery.update({
+            data: {
+              lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+              lastErrorMessage: paymentMethodAvailability.reason,
+              nextRetryAt: nextWaitAt,
+              recoveryAnchorAt: anchorResolution.anchorAt,
+              status: RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
+            },
+            where: { id: workingRecovery.id },
+          });
+          pushRecoveryDiagnostic(summary, {
+            ...diagnosticBase,
+            branch: "skipped_payment_method_read_error",
+          });
+          summary.skipped += 1;
+          continue;
         }
 
-        await db.subscriptionPaymentRecovery.update({
-          data: {
-            lastErrorMessage: paymentMethodAvailability.reason,
-            nextRetryAt: nextWaitAt,
-            status: RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
-            // failureCount intentionally unchanged — no bank attempt.
-          },
-          where: { id: workingRecovery.id },
+        await ensureUnpaidCycleRecoveryWithoutBankAttempt({
+          admin,
+          billingCycleKey: workingRecovery.billingCycleKey,
+          lastErrorMessage: paymentMethodAvailability.reason,
+          selection: billableSelection,
         });
+        // failureCount intentionally unchanged — no bank attempt.
+        if (!bankWindowOpen) {
+          summary.paused += 1;
+        }
 
         console.log("[paymentRecovery] skipped — payment method not usable", {
           failureCount: workingRecovery.failureCount,
           kind: paymentMethodAvailability.kind,
-          nextRetryAt: nextWaitAt.toISOString(),
           reason: paymentMethodAvailability.reason,
           recoveryId: workingRecovery.id,
           selectionId: billableSelection.id,
         });
         pushRecoveryDiagnostic(summary, {
           ...diagnosticBase,
-          branch:
-            paymentMethodAvailability.kind === "temporary_read_error"
-              ? "skipped_payment_method_read_error"
-              : "skipped_missing_payment_method",
+          branch: "skipped_missing_payment_method",
         });
         summary.skipped += 1;
         continue;
@@ -2338,27 +3314,24 @@ export const processDueRecoveryRetries = async (
           billableSelection.subscriptionContractId,
         );
       if (paymentMethodRecheck.kind !== "available") {
-        let nextWaitAt =
-          paymentMethodRecheck.kind === "temporary_read_error"
-            ? new Date(now.getTime() + 60 * 60 * 1000)
-            : resolvePaymentMethodWaitNextRetryAt({
-                now,
-                referenceFailureCount: Math.max(
-                  1,
-                  workingRecovery.failureCount,
-                ),
-              });
-        if (!nextWaitAt || nextWaitAt.getTime() <= now.getTime()) {
-          nextWaitAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-        }
-        await db.subscriptionPaymentRecovery.update({
-          data: {
+        if (paymentMethodRecheck.kind === "temporary_read_error") {
+          await db.subscriptionPaymentRecovery.update({
+            data: {
+              lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+              lastErrorMessage: paymentMethodRecheck.reason,
+              nextRetryAt: new Date(now.getTime() + 60 * 60 * 1000),
+              status: RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
+            },
+            where: { id: workingRecovery.id },
+          });
+        } else {
+          await ensureUnpaidCycleRecoveryWithoutBankAttempt({
+            admin,
+            billingCycleKey: workingRecovery.billingCycleKey,
             lastErrorMessage: paymentMethodRecheck.reason,
-            nextRetryAt: nextWaitAt,
-            status: RECOVERY_STATUS.PAYMENT_METHOD_UPDATE_NEEDED,
-          },
-          where: { id: workingRecovery.id },
-        });
+            selection: billableSelection,
+          });
+        }
         console.log(
           "[paymentRecovery] skipped — payment method unusable on recheck",
           {
@@ -2470,10 +3443,24 @@ export const processDueRecoveryRetries = async (
         continue;
       }
 
-      if (
-        billingResult.status === "failure" ||
-        billingResult.status === "unknown"
-      ) {
+      if (billingResult.status === "unknown") {
+        await db.subscriptionPaymentRecovery.update({
+          data: {
+            lastBillingAttemptId: billingResult.attemptId,
+            lastDeadlineOutcome: RECOVERY_DEADLINE_OUTCOME.TECHNICAL_HOLD,
+            lastErrorMessage:
+              billingResult.errorMessage ??
+              "Paiement en cours ou résultat incertain.",
+            nextRetryAt: null,
+            status: RECOVERY_STATUS.PROCESSING,
+          },
+          where: { id: workingRecovery.id },
+        });
+        summary.skipped += 1;
+        continue;
+      }
+
+      if (billingResult.status === "failure") {
         console.log("[paymentRecovery] retry terminal failure", {
           attemptId: billingResult.attemptId,
           errorCode: billingResult.errorCode,
@@ -2538,10 +3525,6 @@ export const shouldSkipNormalBillingForRecovery = (recovery: {
   }
 
   if (!isOpenRecoveryStatus(recovery.status)) {
-    return false;
-  }
-
-  if (recovery.failureCount <= 0) {
     return false;
   }
 

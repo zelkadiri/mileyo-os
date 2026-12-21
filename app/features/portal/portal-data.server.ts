@@ -47,7 +47,10 @@ import { dedupeSubscriptionSelectionsByContract } from "../../services/subscript
 import { fetchSubscriptionContractShippingAddress } from "../../services/subscriptionContractAddress.server";
 import { listOpenComplimentaryDeliveriesForSelection } from "../../services/complimentaryDelivery.server";
 import { COMPLIMENTARY_DELIVERY_STATUS } from "../../constants/complimentaryDelivery";
-import { derivePortalResumeUi } from "./portal-resume.server";
+import {
+  attachPortalResumeRecoveryContext,
+  derivePortalResumeUi,
+} from "./portal-resume.server";
 import {
   fetchPortalMealOptions,
   toPortalMealsFromBuilder,
@@ -570,11 +573,16 @@ export const loadPortalData = async ({
               )
             : null;
 
+        const resumeRecovery = await attachPortalResumeRecoveryContext({
+          recovery: recoveryRecord,
+          selection: { id: reconciled.id, shop },
+        });
         const resumeUi = derivePortalResumeUi({
           freshNextBillingDate: freshNextBillingDateForResume,
           localNextBillingDate: reconciled.nextBillingDate,
           now: cutoffNow,
-          recovery: recoveryRecord,
+          recovery: resumeRecovery,
+          resumeSelection: { id: reconciled.id, shop },
           selection: {
             nextScheduledDeliveryDate:
               effectiveNextScheduledDeliveryDate ??

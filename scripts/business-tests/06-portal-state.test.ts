@@ -178,10 +178,18 @@ const runSuite = () => {
 
   ctx.scenario("Reprise UI — recovery overdue + NBD future → pay_now");
   ctx.given("failureCount > 0, nextBillingDate future");
+  const recoveryAnchor = new Date("2026-08-21T22:05:00.000Z");
+  const recoveryMonday = new Date("2026-08-24T08:00:00.000Z");
   const recoveryFuture = derivePortalResumeUi({
     freshNextBillingDate: new Date("2099-01-01T00:00:00.000Z"),
     localNextBillingDate: new Date("2099-01-01T00:00:00.000Z"),
-    recovery: { failureCount: 1, status: "retry_scheduled" },
+    now: recoveryMonday,
+    recovery: {
+      claimBillingCycleDueAt: recoveryAnchor,
+      failureCount: 1,
+      recoveryAnchorAt: recoveryAnchor,
+      status: "retry_scheduled",
+    },
     selection: thursdaySelection(),
   });
   ctx.assertTrue(
@@ -197,7 +205,13 @@ const runSuite = () => {
   const recoveryPast = derivePortalResumeUi({
     freshNextBillingDate: stalePast,
     localNextBillingDate: stalePast,
-    recovery: { failureCount: 2, status: "final_failed" },
+    now: recoveryMonday,
+    recovery: {
+      claimBillingCycleDueAt: recoveryAnchor,
+      failureCount: 2,
+      recoveryAnchorAt: recoveryAnchor,
+      status: "final_failed",
+    },
     selection: thursdaySelection(),
   });
   ctx.assertTrue(

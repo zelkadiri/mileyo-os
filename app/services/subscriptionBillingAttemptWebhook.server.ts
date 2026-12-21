@@ -638,6 +638,26 @@ export const handleSubscriptionBillingAttemptFailureWebhook = async ({
     return;
   }
 
+  if (resolved.status !== "failure") {
+    const { holdUnconfirmedAutomaticBilling } = await import(
+      "./subscriptionPaymentRecovery.server"
+    );
+    await holdUnconfirmedAutomaticBilling({
+      billingResult: {
+        attemptId: resolved.attemptId,
+        errorCode: resolved.errorCode,
+        errorMessage:
+          resolved.errorMessage ??
+          "Paiement en cours ou résultat incertain.",
+        orderId: null,
+        paymentAt: null,
+        status: "unknown",
+      },
+      selection,
+    });
+    return;
+  }
+
   const result = await processBillingAttemptFailure({
     admin,
     billingAttemptId: resolved.attemptId,

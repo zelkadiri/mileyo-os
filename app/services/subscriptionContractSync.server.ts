@@ -300,6 +300,15 @@ export const syncSubscriptionContractState = async ({
       webhookTopic: webhookTopic ?? null,
     });
 
+    if (selection.status === SUBSCRIPTION_SELECTION_STATUS.CANCELLED) {
+      const { closeOpenRecoveriesForCancelledSelection } = await import(
+        "./subscriptionPaymentRecovery.server"
+      );
+      await closeOpenRecoveriesForCancelledSelection({
+        selectionId: selection.id,
+      });
+    }
+
     return {
       action: "unchanged",
       localActiveAfter: localActiveBefore,
@@ -322,6 +331,15 @@ export const syncSubscriptionContractState = async ({
     },
     where: { id: selection.id },
   });
+
+  if (updated.status === SUBSCRIPTION_SELECTION_STATUS.CANCELLED) {
+    const { closeOpenRecoveriesForCancelledSelection } = await import(
+      "./subscriptionPaymentRecovery.server"
+    );
+    await closeOpenRecoveriesForCancelledSelection({
+      selectionId: updated.id,
+    });
+  }
 
   logContractSync({
     action: "updated",

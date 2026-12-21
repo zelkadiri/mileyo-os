@@ -45,6 +45,7 @@ const SUBSCRIPTION_PAUSED_EMAIL_SUBJECTS: Record<
   string
 > = {
   payment_final_failure: "Votre abonnement a été suspendu",
+  payment_method_unavailable: "Votre abonnement a été suspendu",
   user_voluntary: "Votre abonnement est en pause",
 };
 

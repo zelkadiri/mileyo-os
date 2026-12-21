@@ -111,10 +111,13 @@ export const RecoveryPaymentCard = ({
             <span style={recoveryBadgeStyle(presentation.badgeTone)}>
               {presentation.badgeLabel}
             </span>
-            {presentation.showAttemptProgress ? (
+            {presentation.deadlineSummary ? (
+              <p style={recoveryTextStyle}>{presentation.deadlineSummary}</p>
+            ) : presentation.showAttemptProgress ? (
               <p style={recoveryTextStyle}>
-                {recovery.failureCount} tentative
-                {recovery.failureCount > 1 ? "s" : ""} sur 3
+                {recovery.failureCount} prélèvement
+                {recovery.failureCount > 1 ? "s" : ""} refusé
+                {recovery.failureCount > 1 ? "s" : ""}
               </p>
             ) : presentation.kind === "payment_method_wait" ||
               presentation.kind === "temporary_check" ? (
@@ -125,7 +128,7 @@ export const RecoveryPaymentCard = ({
           </div>
           {presentation.showAttemptProgress ? (
             <div
-              aria-label={`${recovery.failureCount} tentatives bancaires sur 3`}
+              aria-label={`${recovery.failureCount} prélèvements bancaires refusés`}
               style={recoveryAttemptTrackStyle}
             >
               {[0, 1, 2].map((index) => (
@@ -230,6 +233,11 @@ export const RecoveryPaymentCard = ({
                 <p style={recoveryTextStyle}>
                   Date de finalisation :{" "}
                   {formatAdminParisDateTime(recovery.finalizedAt)}
+                </p>
+              ) : null}
+              {presentation.finalizationReasonLabel ? (
+                <p style={recoveryTextStyle}>
+                  Motif terminal : {presentation.finalizationReasonLabel}
                 </p>
               ) : null}
               {presentation.subscriptionStatusLabel ? (

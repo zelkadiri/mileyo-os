@@ -229,7 +229,10 @@ export const loadSubscriptionsPageData = async (
               recovery.subscriptionMealSelection.shopifyOrderId,
             ) ?? "",
           ) ?? null,
+        deadlinesElapsed: recovery.deadlinesElapsed ?? 0,
         failureCount: recovery.failureCount,
+        finalizationReason: recovery.finalizationReason ?? null,
+        lastDeadlineOutcome: recovery.lastDeadlineOutcome ?? null,
         id: recovery.id,
         lastErrorCode: recovery.lastErrorCode,
         lastErrorMessage: recovery.lastErrorMessage,
@@ -265,6 +268,7 @@ export const loadSubscriptionsPageData = async (
         finalizedAt:
           recovery.status === RECOVERY_STATUS.FINAL_FAILED
             ? resolveFinalizedAt({
+                finalizedAt: recovery.finalizedAt,
                 finalPausedAt: recovery.finalPausedAt,
                 lastFailureAt: recovery.lastFailureAt,
               })
