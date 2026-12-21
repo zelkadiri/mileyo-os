@@ -93,6 +93,13 @@ export const resolveRecoveredAt = ({
   updatedAt?: Date | string | null;
 }) => toDate(claimSucceededAt) ?? toDate(paymentRecoveredEmailSentAt) ?? toDate(updatedAt);
 
+/**
+ * True finalization instant is `finalPausedAt`, written when the 3rd failure
+ * pauses the contract. `lastFailureAt` is the same worker `now` on that 3rd
+ * failure and is the only historical fallback. `updatedAt` is mutable and is
+ * never treated as a finalization date. Rows with neither timestamp stay
+ * undated: shown in full history, excluded from 7/30/90 filters.
+ */
 export const resolveFinalizedAt = ({
   finalPausedAt,
   lastFailureAt,

@@ -163,6 +163,7 @@ export const loadSubscriptionsPageData = async (
 
       const claim = recoveryClaims.find(
         (entry) =>
+          entry.shop === shop &&
           entry.subscriptionMealSelectionId ===
             recovery.subscriptionMealSelectionId &&
           entry.billingCycleKey === recovery.billingCycleKey,

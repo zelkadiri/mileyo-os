@@ -583,6 +583,28 @@ const runSuite = () => {
       "2026-12-15T00:10:00.000Z",
     );
     ctx.assertEqual(
+      "finalized date falls back to lastFailureAt only",
+      resolveFinalizedAt({
+        lastFailureAt: "2026-12-14T23:00:00.000Z",
+      })?.toISOString() ?? null,
+      "2026-12-14T23:00:00.000Z",
+    );
+    ctx.assertEqual(
+      "undated final failure stays undated",
+      resolveFinalizedAt({}),
+      null,
+    );
+    ctx.assertEqual(
+      "undated final failure excluded from 30 day filter",
+      isRecoveryInPeriod(resolveFinalizedAt({}), "30", now),
+      false,
+    );
+    ctx.assertEqual(
+      "undated final failure kept in full history",
+      isRecoveryInPeriod(resolveFinalizedAt({}), "all", now),
+      true,
+    );
+    ctx.assertEqual(
       "stale open flagged",
       Boolean(
         resolveOpenRecoveryStaleLabel(
@@ -671,8 +693,38 @@ const runSuite = () => {
       true,
     );
     ctx.assertEqual(
-      "terminal history queried by period",
-      querySource.includes("queryTerminalIds"),
+      "sql pagination uses LIMIT",
+      querySource.includes("LIMIT ${pageSize}"),
+      true,
+    );
+    ctx.assertEqual(
+      "sql pagination uses OFFSET",
+      querySource.includes("OFFSET ${offset}"),
+      true,
+    );
+    ctx.assertEqual(
+      "claim join constrained by shop",
+      querySource.includes('AND c."shop" = r."shop"'),
+      true,
+    );
+    ctx.assertEqual(
+      "selection join constrained by shop",
+      querySource.includes('AND s."shop" = r."shop"'),
+      true,
+    );
+    ctx.assertEqual(
+      "finalized SQL date ignores updatedAt",
+      querySource.includes(
+        'COALESCE(r."finalPausedAt", r."lastFailureAt")',
+      ) &&
+        !querySource.includes(
+          'COALESCE(r."finalPausedAt", r."lastFailureAt", r."updatedAt")',
+        ),
+      true,
+    );
+    ctx.assertEqual(
+      "dedup before pagination",
+      querySource.includes("DISTINCT ON (r.id)"),
       true,
     );
     ctx.assertEqual(
