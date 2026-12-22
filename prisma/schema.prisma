@@ -160,6 +160,7 @@ model SubscriptionMealSelection {
   paymentRecoveries SubscriptionPaymentRecovery[]
   boxChanges        SubscriptionBoxChange[]
   billingCycleClaims SubscriptionBillingCycleClaim[]
+  promotions        SubscriptionPromotion[]
   complimentaryDeliveries ComplimentaryDelivery[]
 
   @@unique([shop, shopifyOrderId])
@@ -204,6 +205,55 @@ model ComplimentaryDelivery {
   @@unique([subscriptionMealSelectionId, scheduledDeliveryDate])
   @@index([shop, status, mealCutoffAt])
   @@index([subscriptionContractId, status])
+}
+
+/// Historical mapping of the existing SubscriptionPromotion table.
+/// Schema reflection only — promotion engine, routes, and UI stay inactive.
+model SubscriptionPromotion {
+  id                          String    @id @default(cuid())
+  shop                        String
+  /// Numeric or GID — callers normalize; stored as provided at schedule time.
+  subscriptionContractId      String
+  subscriptionMealSelectionId String?
+  /// Idempotent ops key (client-provided or generated). Unique per shop.
+  operationId                 String
+  /// fixed_amount | percentage | target_price | free_box
+  kind                        String
+  /// Cents for fixed_amount / target_price. Null for percentage / free_box.
+  valueCents                  Int?
+  /// 0–100 for percentage. Null otherwise.
+  valuePercent                Int?
+  /// Max recurring Shopify cycles once applied. Null = until endsAt / manual cancel.
+  cycleLimit                  Int?
+  /// Inclusive start of promotion window (Europe/Paris billing instant).
+  startsAt                    DateTime
+  /// Optional inclusive end; when set, promotion must not apply after this instant.
+  endsAt                      DateTime?
+  /// scheduled | applying | active | removing | completed | cancelled | failed
+  status                      String
+  commercialReason            String?
+  shopifyDiscountId           String?
+  shopifyDiscountTitle        String?
+  appliedAt                   DateTime?
+  removedAt                   DateTime?
+  cancelledAt                 DateTime?
+  failedAt                    DateTime?
+  failureReason               String?
+  /// Last Shopify net amount (cents) successfully verified before a charge.
+  lastVerifiedAmountCents     Int?
+  lastVerifiedAt              DateTime?
+  /// Append-only JSON array of { at, event, detail? }.
+  historyJson                 Json      @default("[]")
+  createdAt                   DateTime  @default(now())
+  updatedAt                   DateTime  @updatedAt
+
+  subscriptionMealSelection SubscriptionMealSelection? @relation(fields: [subscriptionMealSelectionId], references: [id], onDelete: SetNull)
+
+  @@unique([shop, operationId])
+  @@index([shop, status])
+  @@index([subscriptionContractId, status])
+  @@index([subscriptionMealSelectionId, status])
+  @@index([shop, startsAt, status])
 }
 
 // Intent to change box size on a future billing cycle (BOX-CHANGE-2).

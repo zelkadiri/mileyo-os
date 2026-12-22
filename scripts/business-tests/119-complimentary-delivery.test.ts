@@ -205,8 +205,8 @@ const run = async () => {
       "app/services/subscriptionBillingWorker.server.ts",
     );
 
-    ctx.assertFalse(
-      "no SubscriptionPromotion model in isolated schema",
+    ctx.assertTrue(
+      "schema maps existing SubscriptionPromotion table without enabling the engine",
       schema.includes("model SubscriptionPromotion"),
     );
     ctx.assertFalse(
